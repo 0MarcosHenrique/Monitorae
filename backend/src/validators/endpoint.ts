@@ -1,11 +1,6 @@
 import { z } from 'zod'
 
-export const queryParamsSchema = z.object({
-  userId: z.string().uuid().optional(),
-})
-
 export const createEndpointSchema = z.object({
-  userId: z.string().uuid().optional(),
   name: z.string().min(3).max(100),
   url: z.string().url(),
   method: z.enum(['GET', 'POST', 'PUT', 'DELETE', 'PATCH']).default('GET'),

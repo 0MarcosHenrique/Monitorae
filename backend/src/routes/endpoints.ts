@@ -1,12 +1,11 @@
-import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
+import { FastifyInstance, FastifyReply } from 'fastify'
 import { prisma } from '../lib/prisma'
+import { requireAuth } from '../middleware/requireAuth'
 import { processEndpointHealthCheck } from '../services/healthCheckRunner'
-import { verifyAuthToken } from '../services/auth'
 import { addEndpointJob, removeEndpointJob } from '../workers/scheduler'
 import {
   createEndpointSchema,
   endpointIdParamsSchema,
-  queryParamsSchema,
   updateEndpointSchema,
 } from '../validators/endpoint'
 
@@ -26,49 +25,16 @@ const sendError = (reply: FastifyReply, error: unknown, statusCode: number) => {
   })
 }
 
-const getDemoUserId = async () => {
-  const user = await prisma.user.upsert({
-    where: {
-      email: 'demo@monitorae.com',
-    },
-    update: {},
-    create: {
-      email: 'demo@monitorae.com',
-      name: 'Demo User',
-      slug: 'demo',
-    },
-  })
-
-  return user.id
-}
-
-const getAuthenticatedUserId = (request: FastifyRequest) => {
-  const authorization = request.headers.authorization
-
-  if (!authorization?.startsWith('Bearer ')) {
-    return null
-  }
-
-  const payload = verifyAuthToken(authorization.slice('Bearer '.length))
-
-  return payload?.userId || null
-}
-
 export const endpointRoutes = async (fastify: FastifyInstance) => {
+  // Toda rota de endpoints exige usuário autenticado; request.userId vem do token.
+  fastify.decorateRequest('userId', '')
+  fastify.addHook('preHandler', requireAuth)
+
   fastify.get('/', async (request, reply) => {
     try {
-      const result = queryParamsSchema.safeParse(request.query)
-
-      if (!result.success) {
-        return sendError(reply, result.error.format(), 400)
-      }
-
-      const { userId } = result.data
-      const authenticatedUserId = getAuthenticatedUserId(request)
-
       const endpoints = await prisma.endpoint.findMany({
         where: {
-          userId: authenticatedUserId || userId || undefined,
+          userId: request.userId,
           isActive: true,
         },
         orderBy: {
@@ -99,10 +65,8 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
         return sendError(reply, 'Invalid ID format', 400)
       }
 
-      const { id } = result.data
-
-      const endpoint = await prisma.endpoint.findUnique({
-        where: { id },
+      const endpoint = await prisma.endpoint.findFirst({
+        where: { id: result.data.id, userId: request.userId, isActive: true },
         include: {
           healthChecks: {
             orderBy: {
@@ -125,13 +89,7 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
         },
       })
 
-      if (!endpoint || !endpoint.isActive) {
-        return sendError(reply, 'Endpoint not found', 404)
-      }
-
-      const authenticatedUserId = getAuthenticatedUserId(request)
-
-      if (authenticatedUserId && endpoint.userId !== authenticatedUserId) {
+      if (!endpoint) {
         return sendError(reply, 'Endpoint not found', 404)
       }
 
@@ -150,17 +108,11 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
         return sendError(reply, 'Invalid ID format', 400)
       }
 
-      const endpoint = await prisma.endpoint.findUnique({
-        where: { id: result.data.id },
+      const endpoint = await prisma.endpoint.findFirst({
+        where: { id: result.data.id, userId: request.userId, isActive: true },
       })
 
-      if (!endpoint || !endpoint.isActive) {
-        return sendError(reply, 'Endpoint not found', 404)
-      }
-
-      const authenticatedUserId = getAuthenticatedUserId(request)
-
-      if (authenticatedUserId && endpoint.userId !== authenticatedUserId) {
+      if (!endpoint) {
         return sendError(reply, 'Endpoint not found', 404)
       }
 
@@ -185,12 +137,10 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
         return sendError(reply, result.error.format(), 400)
       }
 
-      const authenticatedUserId = getAuthenticatedUserId(request)
-      const userId = authenticatedUserId || result.data.userId || await getDemoUserId()
       const endpoint = await prisma.endpoint.create({
         data: {
           ...result.data,
-          userId,
+          userId: request.userId,
         },
       })
 
@@ -217,17 +167,11 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       const { id } = paramsResult.data
 
-      const existing = await prisma.endpoint.findUnique({
-        where: { id },
+      const existing = await prisma.endpoint.findFirst({
+        where: { id, userId: request.userId, isActive: true },
       })
 
-      if (!existing || !existing.isActive) {
-        return sendError(reply, 'Endpoint not found', 404)
-      }
-
-      const authenticatedUserId = getAuthenticatedUserId(request)
-
-      if (authenticatedUserId && existing.userId !== authenticatedUserId) {
+      if (!existing) {
         return sendError(reply, 'Endpoint not found', 404)
       }
 
@@ -255,17 +199,11 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       const { id } = result.data
 
-      const existing = await prisma.endpoint.findUnique({
-        where: { id },
+      const existing = await prisma.endpoint.findFirst({
+        where: { id, userId: request.userId, isActive: true },
       })
 
-      if (!existing || !existing.isActive) {
-        return sendError(reply, 'Endpoint not found', 404)
-      }
-
-      const authenticatedUserId = getAuthenticatedUserId(request)
-
-      if (authenticatedUserId && existing.userId !== authenticatedUserId) {
+      if (!existing) {
         return sendError(reply, 'Endpoint not found', 404)
       }
 
