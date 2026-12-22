@@ -8,7 +8,7 @@ import { EndpointEditForm } from '@/components/EndpointEditForm'
 import { EndpointForm } from '@/components/EndpointForm'
 import { RunCheckButton } from '@/components/RunCheckButton'
 import { ThemeToggle } from '@/components/ThemeToggle'
-import { authChangedEvent, endpointsChangedEvent, getAuthHeaders, getAuthToken } from '@/lib/authToken'
+import { authChangedEvent, clearAuthToken, endpointsChangedEvent, getAuthHeaders, getAuthToken } from '@/lib/authToken'
 
 export type HealthCheck = {
   statusCode: number | null
@@ -35,11 +35,6 @@ type ApiResponse = {
   success: boolean
   data: Endpoint[]
   error: unknown
-}
-
-type DashboardClientProps = {
-  initialEndpoints: Endpoint[]
-  initialError: string | null
 }
 
 const apiBaseUrl =
@@ -91,9 +86,10 @@ function buildSparkline(endpoints: Endpoint[], fallback: number) {
   return points.map((value) => Math.max((value / max) * 100, 12))
 }
 
-export function DashboardClient({ initialEndpoints, initialError }: DashboardClientProps) {
-  const [endpoints, setEndpoints] = useState(initialEndpoints)
-  const [error, setError] = useState(initialError)
+export function DashboardClient() {
+  const [endpoints, setEndpoints] = useState<Endpoint[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const [isLoading, setIsLoading] = useState(true)
   const [isAuthenticatedView, setIsAuthenticatedView] = useState(false)
   const [editingEndpointId, setEditingEndpointId] = useState<string | null>(null)
 
@@ -101,10 +97,24 @@ export function DashboardClient({ initialEndpoints, initialError }: DashboardCli
     const token = getAuthToken()
     setIsAuthenticatedView(Boolean(token))
 
+    if (!token) {
+      setEndpoints([])
+      setError(null)
+      setIsLoading(false)
+      return
+    }
+
     try {
       const response = await fetch(`${apiBaseUrl}/api/endpoints`, {
+        cache: 'no-store',
         headers: getAuthHeaders(),
       })
+
+      if (response.status === 401) {
+        // Token expirado ou inválido: limpa e volta ao estado "sem login".
+        clearAuthToken()
+        return
+      }
 
       if (!response.ok) {
         setError(`API returned ${response.status}`)
@@ -125,11 +135,13 @@ export function DashboardClient({ initialEndpoints, initialError }: DashboardCli
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not connect to API')
       setEndpoints([])
+    } finally {
+      setIsLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    setIsAuthenticatedView(Boolean(getAuthToken()))
+    void loadEndpoints()
 
     const handleRefresh = () => {
       void loadEndpoints()
@@ -227,7 +239,7 @@ export function DashboardClient({ initialEndpoints, initialError }: DashboardCli
         <section className="dashboard" id="overview">
           <div className="status-strip">
             <span className={`status-dot ${error ? 'warn' : 'ok'}`} />
-            {error ? 'API unavailable' : isAuthenticatedView ? 'Account data' : 'Demo data'}
+            {error ? 'API unavailable' : isAuthenticatedView ? 'Account data' : 'Signed out'}
           </div>
 
           <div className="metric-grid" aria-label="Monitoring summary">
@@ -298,7 +310,11 @@ export function DashboardClient({ initialEndpoints, initialError }: DashboardCli
                 </div>
               </div>
 
-              {endpoints.length === 0 ? (
+              {isLoading ? (
+                <div className="empty-state">Loading monitors...</div>
+              ) : !isAuthenticatedView ? (
+                <div className="empty-state">Sign in or create an account to manage your monitors.</div>
+              ) : endpoints.length === 0 ? (
                 <div className="empty-state">No active endpoints found.</div>
               ) : (
                 <div className="table-scroll">
