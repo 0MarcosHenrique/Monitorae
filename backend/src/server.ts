@@ -1,18 +1,24 @@
+// IMPORTANTE: manter este import em primeiro lugar. Ele valida a configuração e
+// encerra o processo se estiver inválida, antes de qualquer porta, worker ou scheduler.
+import { config } from './config'
 import Fastify from 'fastify'
-import cors from '@fastify/cors'
+import { registerCors } from './plugins/cors'
 import { authRoutes } from './routes/auth'
 import { endpointRoutes } from './routes/endpoints'
+import { describeError } from './lib/safeLog'
 import './workers/healthCheckProcessor'
 import { scheduleHealthChecks } from './workers/scheduler'
 
 const server = Fastify({
-  logger: true,
+  logger: {
+    redact: {
+      paths: ['req.headers.authorization', 'req.headers.cookie', 'res.headers["set-cookie"]'],
+      censor: '[REDACTED]',
+    },
+  },
 })
 
-server.register(cors, {
-  origin: 'http://localhost:3000',
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'],
-})
+registerCors(server, config.corsOrigins)
 
 server.get('/health', async () => {
   return {
@@ -27,12 +33,12 @@ server.register(endpointRoutes, { prefix: '/api/endpoints' })
 
 const start = async () => {
   try {
-    await server.listen({ port: 3001, host: '0.0.0.0' })
-    console.log('Server is running on http://localhost:3001')
+    await server.listen({ port: config.port, host: '0.0.0.0' })
+    console.log(`Server is running on port ${config.port}`)
 
     await scheduleHealthChecks()
   } catch (err) {
-    server.log.error(err)
+    server.log.error(describeError(err), 'Failed to start server')
     process.exit(1)
   }
 }

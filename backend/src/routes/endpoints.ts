@@ -1,5 +1,6 @@
 import { FastifyInstance, FastifyReply } from 'fastify'
 import { prisma } from '../lib/prisma'
+import { describeError } from '../lib/safeLog'
 import { requireAuth } from '../middleware/requireAuth'
 import { processEndpointHealthCheck } from '../services/healthCheckRunner'
 import { addEndpointJob, removeEndpointJob } from '../workers/scheduler'
@@ -52,7 +53,7 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       return sendSuccess(reply, endpoints)
     } catch (err) {
-      fastify.log.error(err)
+      fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }
   })
@@ -95,7 +96,7 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       return sendSuccess(reply, endpoint)
     } catch (err) {
-      fastify.log.error(err)
+      fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }
   })
@@ -124,7 +125,7 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       return sendSuccess(reply, processed, 201)
     } catch (err) {
-      fastify.log.error(err)
+      fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }
   })
@@ -148,7 +149,7 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       return sendSuccess(reply, endpoint, 201)
     } catch (err) {
-      fastify.log.error(err)
+      fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }
   })
@@ -184,7 +185,7 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       return sendSuccess(reply, updatedEndpoint)
     } catch (err) {
-      fastify.log.error(err)
+      fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }
   })
@@ -216,7 +217,7 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       return sendSuccess(reply, { id, deleted: true })
     } catch (err) {
-      fastify.log.error(err)
+      fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }
   })

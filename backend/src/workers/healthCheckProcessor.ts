@@ -1,6 +1,7 @@
 import { Job, Worker } from 'bullmq'
 import { HealthCheckJob, redisConnection } from './healthCheckQueue'
 import { processEndpointHealthCheck } from '../services/healthCheckRunner'
+import { logSafeError, safeUrlLabel } from '../lib/safeLog'
 
 const log = {
   success: (msg: string) => console.log(`\x1b[32m[OK]\x1b[0m ${msg}`),
@@ -27,12 +28,14 @@ export const healthCheckWorker = new Worker<HealthCheckJob>('health-checks', asy
   }
 
   if (processed.previousStatus && processed.previousStatus !== processed.currentStatus) {
-    log.warn(`Status changed from ${processed.previousStatus} to ${processed.currentStatus} (${data.url})`)
+    log.warn(`Status changed from ${processed.previousStatus} to ${processed.currentStatus} (${safeUrlLabel(data.url)})`)
   }
 
   if (processed.result.isUp) {
-    log.success(`${data.url} -> [${processed.result.statusCode}] ${processed.result.latency.toFixed(2)}ms`)
+    log.success(`${safeUrlLabel(data.url)} -> [${processed.result.statusCode}] ${processed.result.latency.toFixed(2)}ms`)
   } else {
-    log.error(`${data.url} -> [${processed.result.statusCode || 'FAILED'}] ${processed.result.errorMessage}`)
+    log.error(`${safeUrlLabel(data.url)} -> [${processed.result.statusCode || 'FAILED'}] ${processed.result.errorMessage}`)
   }
 }, { connection: redisConnection })
+
+healthCheckWorker.on('error', (error) => logSafeError('WORKER', error))

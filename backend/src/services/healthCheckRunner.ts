@@ -1,10 +1,9 @@
-import Redis from 'ioredis'
 import { prisma } from '../lib/prisma'
+import { createRedisClient } from '../lib/redis'
 import { runHealthCheck } from './checker'
 import { createAndDispatchAlerts } from './alertNotifier'
 
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379'
-const publisher = new Redis(redisUrl, { maxRetriesPerRequest: null })
+const publisher = createRedisClient('publisher')
 
 type HealthCheckEndpoint = {
   id: string

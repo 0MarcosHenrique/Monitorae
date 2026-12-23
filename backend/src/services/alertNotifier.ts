@@ -1,6 +1,7 @@
 import axios from 'axios'
 import nodemailer from 'nodemailer'
 import { prisma } from '../lib/prisma'
+import { logSafeError } from '../lib/safeLog'
 
 type AlertType = 'DOWN' | 'UP_AGAIN' | 'HIGH_LATENCY' | 'SSL_EXPIRING'
 type AlertChannel = 'EMAIL' | 'DISCORD' | 'TELEGRAM'
@@ -96,6 +97,20 @@ const sendAlert = async (channel: AlertChannel, message: string) => {
   return sendEmailAlert(message)
 }
 
+/**
+ * Envia o alerta por um canal. Falhas são registradas apenas com dados seguros
+ * (canal, categoria, código e status HTTP): o erro do axios carrega a URL do
+ * webhook/bot (com token) e os headers, e nunca deve ir para o log.
+ */
+export const deliverAlert = async (channel: AlertChannel, message: string): Promise<boolean> => {
+  try {
+    return await sendAlert(channel, message)
+  } catch (error) {
+    logSafeError('ALERT', error, { channel })
+    return false
+  }
+}
+
 export const createAndDispatchAlerts = async ({ endpointId, type, message }: AlertInput) => {
   const configuredChannels = getConfiguredChannels()
   const channels = configuredChannels.length > 0 ? configuredChannels : ['EMAIL' as AlertChannel]
@@ -110,20 +125,16 @@ export const createAndDispatchAlerts = async ({ endpointId, type, message }: Ale
       },
     })
 
-    try {
-      const sent = await sendAlert(channel, message)
+    const sent = await deliverAlert(channel, message)
 
-      if (sent) {
-        await prisma.alert.update({
-          where: { id: alert.id },
-          data: {
-            sent: true,
-            sentAt: new Date(),
-          },
-        })
-      }
-    } catch (error) {
-      console.error(`[ALERT] Failed to send ${channel} alert`, error)
+    if (sent) {
+      await prisma.alert.update({
+        where: { id: alert.id },
+        data: {
+          sent: true,
+          sentAt: new Date(),
+        },
+      })
     }
   }
 }
