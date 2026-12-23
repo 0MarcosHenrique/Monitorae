@@ -5,16 +5,13 @@ import Fastify from 'fastify'
 import { registerCors } from './plugins/cors'
 import { authRoutes } from './routes/auth'
 import { endpointRoutes } from './routes/endpoints'
-import { describeError } from './lib/safeLog'
+import { describeError, loggerRedactOptions } from './lib/safeLog'
 import './workers/healthCheckProcessor'
 import { scheduleHealthChecks } from './workers/scheduler'
 
 const server = Fastify({
   logger: {
-    redact: {
-      paths: ['req.headers.authorization', 'req.headers.cookie', 'res.headers["set-cookie"]'],
-      censor: '[REDACTED]',
-    },
+    redact: loggerRedactOptions,
   },
 })
 

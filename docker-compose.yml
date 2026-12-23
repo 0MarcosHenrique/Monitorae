@@ -4,15 +4,17 @@ services:
     container_name: monitorae-postgres
     restart: always
     environment:
-      POSTGRES_USER: admin
-      POSTGRES_PASSWORD: admin123
-      POSTGRES_DB: monitorae
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env (see .env.example)}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (see .env.example)}
+      POSTGRES_DB: ${POSTGRES_DB:-monitorae}
+    # Acesso do host (prisma migrate/studio, psql) restrito ao loopback, nunca 0.0.0.0.
+    # Os serviços do compose usam a rede interna (postgres:5432) e não dependem desta porta.
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U admin -d monitorae"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -21,10 +23,13 @@ services:
     image: redis:7
     container_name: monitorae-redis
     restart: always
-    ports:
-      - "6379:6379"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env (see .env.example)}
+    # Autenticação obrigatória. Sem "ports": o Redis só é acessível pela rede interna do compose.
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # Sem a senha o PING devolve NOAUTH e o grep falha: o healthcheck também prova que a auth está ativa.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -38,10 +43,11 @@ services:
     ports:
       - "3001:3001"
     environment:
-      - DATABASE_URL=postgresql://admin:admin123@postgres:5432/monitorae
-      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgresql://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-monitorae}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379
       - PORT=3001
-      - AUTH_TOKEN_SECRET=${AUTH_TOKEN_SECRET:-monitorae-dev-secret}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000}
+      - AUTH_TOKEN_SECRET=${AUTH_TOKEN_SECRET:?Set AUTH_TOKEN_SECRET in .env (see .env.example)}
       - AUTH_TOKEN_TTL_SECONDS=${AUTH_TOKEN_TTL_SECONDS:-604800}
       - ALERT_CHANNELS=${ALERT_CHANNELS:-}
       - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}

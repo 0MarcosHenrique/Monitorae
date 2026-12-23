@@ -128,13 +128,17 @@ export const createAndDispatchAlerts = async ({ endpointId, type, message }: Ale
     const sent = await deliverAlert(channel, message)
 
     if (sent) {
-      await prisma.alert.update({
-        where: { id: alert.id },
-        data: {
-          sent: true,
-          sentAt: new Date(),
-        },
-      })
+      try {
+        await prisma.alert.update({
+          where: { id: alert.id },
+          data: {
+            sent: true,
+            sentAt: new Date(),
+          },
+        })
+      } catch (error) {
+        logSafeError('ALERT', error, { channel, stage: 'mark-sent' })
+      }
     }
   }
 }
