@@ -82,6 +82,8 @@ describe('versioned files', () => {
     // Montados por concatenação para este arquivo não casar consigo mesmo.
     const needles = ['admin' + '123', 'monitorae-dev' + '-secret', 'change-me-in' + '-production']
     const offenders: string[] = []
+    // Arquivos que citam esses valores de propósito, como entradas que devem ser REJEITADAS.
+    const rejectionFixtures = new Set(['backend/src/config/env.ts', 'backend/tests/config.test.ts', 'backend/tests/startup.test.ts'])
 
     for (const file of files) {
       let content = ''
@@ -93,7 +95,7 @@ describe('versioned files', () => {
       }
 
       // A lista de bloqueio da validação precisa conter estes valores para poder rejeitá-los.
-      if (file === 'backend/src/config/env.ts') {
+      if (rejectionFixtures.has(file)) {
         continue
       }
 
