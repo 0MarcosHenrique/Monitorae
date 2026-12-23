@@ -19,30 +19,41 @@ This is the recommended way to run the project locally because it starts Postgre
 - Frontend: `http://localhost:3000`
 - Backend API: `http://localhost:3001`
 - Backend health check: `http://localhost:3001/health`
-- PostgreSQL: `localhost:5432`
-- Redis: `localhost:6379`
+- PostgreSQL: `127.0.0.1:5432` (loopback only; used by host tooling such as `prisma migrate`)
+- Redis: not published to the host (reachable only inside the Docker network)
 
 ## Environment Variables
 
-Backend:
+Copy `.env.example` to `.env` (git-ignored) and fill in every `<...>` placeholder with random values.
+Generate each secret with:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+Backend (names only; see `.env.example` for descriptions):
 
 ```env
-DATABASE_URL=postgresql://admin:admin123@localhost:5432/monitorae
-REDIS_URL=redis://localhost:6379
-PORT=3001
-AUTH_TOKEN_SECRET=change-me-in-production
-AUTH_TOKEN_TTL_SECONDS=604800
-ALERT_CHANNELS=DISCORD,TELEGRAM,EMAIL
+DATABASE_URL=
+REDIS_URL=                # must include the Redis password: redis://:<password>@host:6379
+AUTH_TOKEN_SECRET=        # required, 32+ random bytes (hex or base64); the server refuses to start otherwise
+AUTH_TOKEN_TTL_SECONDS=   # optional, 60..2592000 (default 604800)
+PORT=                     # optional, 1..65535 (default 3001)
+CORS_ORIGINS=             # comma-separated origins; required when NODE_ENV=production
+ALERT_CHANNELS=
 DISCORD_WEBHOOK_URL=
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
 SMTP_HOST=
-SMTP_PORT=587
+SMTP_PORT=
 SMTP_USER=
 SMTP_PASS=
 ALERT_EMAIL_FROM=
 ALERT_EMAIL_TO=
 ```
+
+Docker Compose additionally requires `POSTGRES_USER`, `POSTGRES_PASSWORD` and `REDIS_PASSWORD` (it builds
+`DATABASE_URL` and `REDIS_URL` for the backend container from them).
 
 Frontend:
 

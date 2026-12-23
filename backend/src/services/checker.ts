@@ -82,10 +82,12 @@ export const runHealthCheck = async (options: CheckerOptions): Promise<CheckerRe
       } else if (error.message === 'Network Error') {
         errorMessage = 'Erro de conexão'
       } else {
-        errorMessage = error.message || 'Erro HTTP desconhecido'
+        // Não repassa error.message: ele pode conter IP/porta internos ou a URL.
+        const code = typeof error.code === 'string' && /^[A-Z][A-Z0-9_]{1,39}$/.test(error.code) ? error.code : null
+        errorMessage = code ? `Falha na requisição (${code})` : 'Falha na requisição'
       }
     } else {
-      errorMessage = error instanceof Error ? error.message : 'Erro interno ao realizar check'
+      errorMessage = 'Erro interno ao realizar check'
     }
 
     return {

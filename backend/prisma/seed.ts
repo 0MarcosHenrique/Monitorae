@@ -1,8 +1,21 @@
 import { PrismaClient } from '@prisma/client'
-
-const prisma = new PrismaClient()
+import { assertSeedAllowed, SeedGuardError } from './seedGuard'
 
 async function main() {
+  // A proteção roda ANTES de criar o cliente e de qualquer deleteMany.
+  const target = assertSeedAllowed(process.env)
+  const prisma = new PrismaClient()
+
+  try {
+    await seed(prisma)
+  } finally {
+    await prisma.$disconnect()
+  }
+
+  console.log(`Seed finalizado em ${target.host}/${target.database}`)
+}
+
+async function seed(prisma: PrismaClient) {
   console.log('Iniciando o seeding do banco de dados...')
 
   // Limpa o banco de dados (opcional, evita erros de chave duplicada ao rodar várias vezes)
@@ -130,11 +143,12 @@ async function main() {
   console.log('🎉 Seeding concluído com sucesso!')
 }
 
-main()
-  .catch((e) => {
-    console.error(e)
-    process.exit(1)
-  })
-  .finally(async () => {
-    await prisma.$disconnect()
-  })
+main().catch((e) => {
+  if (e instanceof SeedGuardError) {
+    console.error(`[SEED] ${e.message}`)
+  } else {
+    console.error('[SEED] Seed failed.', e instanceof Error ? e.name : 'unknown error')
+  }
+
+  process.exit(1)
+})

@@ -1,14 +1,8 @@
 import { Queue } from 'bullmq'
+import { redisConnectionOptions } from '../lib/redis'
+import { logSafeError } from '../lib/safeLog'
 
-const redisUrl = new URL(process.env.REDIS_URL || 'redis://localhost:6379')
-
-export const redisConnection = {
-  host: redisUrl.hostname,
-  port: Number(redisUrl.port || 6379),
-  username: redisUrl.username || undefined,
-  password: redisUrl.password || undefined,
-  maxRetriesPerRequest: null,
-}
+export const redisConnection = redisConnectionOptions
 
 export interface HealthCheckJob {
   endpointId: string
@@ -31,3 +25,5 @@ export const healthCheckQueue = new Queue<HealthCheckJob, void, 'check'>('health
     },
   },
 })
+
+healthCheckQueue.on('error', (error) => logSafeError('QUEUE', error))

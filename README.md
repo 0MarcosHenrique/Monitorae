@@ -47,6 +47,29 @@ The goal is to provide a practical dashboard where users can register endpoints,
 
 See [REQUIREMENTS.md](./REQUIREMENTS.md) for local ports, environment variables and verification commands.
 
+### Configure Secrets (required)
+
+The backend refuses to start without a valid configuration, and Docker Compose will not start without
+credentials. Create your local `.env` from the example and replace every placeholder with random values:
+
+```bash
+cp .env.example .env
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"   # run once per secret
+```
+
+- `AUTH_TOKEN_SECRET`: 32+ random bytes (64 hex characters). Defaults and placeholders are rejected.
+  **Changing it invalidates every issued token; users must log in again.**
+- `POSTGRES_USER` / `POSTGRES_PASSWORD` / `REDIS_PASSWORD`: Redis authentication is mandatory.
+- `CORS_ORIGINS`: explicit list of allowed frontend origins (no wildcard). Defaults to `http://localhost:3000`
+  in development; **required** when `NODE_ENV=production` (use your real `https://` origin).
+- `PORT`: optional backend port (1-65535, default 3001).
+
+Network exposure: Redis is not published to the host. PostgreSQL is published only on `127.0.0.1`
+(for host tooling such as `prisma migrate`); remove that mapping if you do not need it.
+
+Already have a local PostgreSQL volume created with older credentials? Changing `POSTGRES_PASSWORD` does
+**not** change an existing database. See [docs/credential-rotation.md](./docs/credential-rotation.md).
+
 ### Run With Docker
 
 ```bash
@@ -71,6 +94,23 @@ npm run prisma:migrate
 npm run prisma:seed
 npm run dev
 ```
+
+### Safe Seed (destructive)
+
+`npm run prisma:seed` **deletes all data** before inserting demo data. It refuses to run unless all of
+these are set explicitly on the command line (never in `.env`):
+
+```bash
+APP_ENV=development \
+SEED_CONFIRM_DESTRUCTIVE=delete-all-data \
+SEED_TARGET_DATABASE=<exact database name from DATABASE_URL> \
+DATABASE_URL=postgresql://<user>:<password>@127.0.0.1:5432/<database> \
+npm run prisma:seed
+```
+
+It is blocked when `NODE_ENV=production`, when `APP_ENV` is not `development`/`test`, when the database
+host is not local (`localhost`, `127.0.0.1`, `::1`, `postgres`), or when the database name is not confirmed.
+Prisma also reads `backend/.env`: make sure `DATABASE_URL` points where you intend before running it.
 
 ### Useful Frontend Commands
 

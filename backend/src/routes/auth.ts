@@ -1,5 +1,6 @@
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { prisma } from '../lib/prisma'
+import { describeError } from '../lib/safeLog'
 import { createAuthToken, hashPassword, verifyAuthToken, verifyPassword } from '../services/auth'
 import { loginSchema, registerSchema } from '../validators/auth'
 
@@ -77,7 +78,7 @@ export const authRoutes = async (fastify: FastifyInstance) => {
         token: createAuthToken(user.id),
       }, 201)
     } catch (err) {
-      fastify.log.error(err)
+      fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }
   })
@@ -110,7 +111,7 @@ export const authRoutes = async (fastify: FastifyInstance) => {
         token: createAuthToken(user.id),
       })
     } catch (err) {
-      fastify.log.error(err)
+      fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }
   })
@@ -140,7 +141,7 @@ export const authRoutes = async (fastify: FastifyInstance) => {
 
       return sendSuccess(reply, user)
     } catch (err) {
-      fastify.log.error(err)
+      fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }
   })
