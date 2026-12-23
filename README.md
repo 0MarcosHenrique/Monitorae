@@ -67,6 +67,10 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"   # run
 Network exposure: Redis is not published to the host. PostgreSQL is published only on `127.0.0.1`
 (for host tooling such as `prisma migrate`); remove that mapping if you do not need it.
 
+Port conflict: if something on your machine already listens on 5432 (for example a PostgreSQL installed as
+a Windows service), Docker fails with a "ports are not available" error. Set `POSTGRES_HOST_PORT=5433` (or any
+free port) in `.env` and use that port in `DATABASE_URL` for host tooling (`127.0.0.1:5433`).
+
 Already have a local PostgreSQL volume created with older credentials? Changing `POSTGRES_PASSWORD` does
 **not** change an existing database. See [docs/credential-rotation.md](./docs/credential-rotation.md).
 
