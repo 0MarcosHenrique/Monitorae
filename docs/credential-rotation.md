@@ -53,6 +53,15 @@ Do **not** run `docker compose down -v` and do not delete the volume: that destr
 
 6. **Verify**: `curl http://localhost:3001/health`, log in, and confirm your monitors are still listed.
 
+## Troubleshooting
+
+- **`ports are not available: exposing port TCP 127.0.0.1:5432`** when running `docker compose up -d`: another
+  process (often a PostgreSQL Windows service) already uses that port. This does not affect your data. Set
+  `POSTGRES_HOST_PORT` to a free port (for example 5433) in `.env`, update the port in `backend/.env` for host
+  tooling, and run `docker compose up -d` again. Find the owner with `netstat -ano | findstr :5432`.
+- To confirm the old password no longer works, test over TCP with the container's own address
+  (`psql -h "$(hostname -i)"`): connections to `127.0.0.1` *inside* the container are trusted by the official image.
+
 ## Rollback
 
 Restore the previous `.env` values only if you have not yet changed the password in step 3. After step 3,
