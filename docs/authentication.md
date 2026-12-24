@@ -24,8 +24,19 @@
 Redis scripts are atomic (no other command runs in between) but **have no rollback**: a command that fails inside the script
 leaves earlier writes in place. The script therefore checks every result (`redis.pcall`) and **undoes explicitly**:
 
-1. `GET` the marker `monitorae:session-replaced:<sha256(previous id)>`; if it equals this attempt's hash the script already ran
-   (an automatic resend by ioredis after a reconnect) and answers `OK` again - it is **idempotent**.
+1. `GET` the marker `monitorae:session-replaced:<sha256(previous id)>`. **The marker only identifies the attempt; it is never proof of
+   success.** If it equals this attempt's hash the call is a *resend* (ioredis resends unfulfilled commands after a reconnect - also
+   commands that already timed out client-side), and the verdict is derived from the real state, atomically, in the same execution:
+
+   | NEW session | PREVIOUS | answer |
+   |---|---|---|
+   | exactly this attempt's payload | gone | `OK` (no side effects) |
+   | gone | gone | `ERR_REPLAY_GONE` - revoked meanwhile; **never recreated** (reason `replay_revoked`) |
+   | gone or this attempt's payload | still present | not a success: the attempt is undone and confirmed (`ERR_REPLAY_INCOMPLETE`, reason `replay_incomplete`; `ERR_COMP` if undo is impossible) |
+   | a different payload | any | `ERR_REPLAY_INCONSISTENT` (reason `state_inconsistent`): nothing is overwritten or removed |
+
+   The NEW key (script and TypeScript cleanup alike) is only ever removed if its content is *exactly* this attempt's payload; the
+   marker only if it holds this attempt's hash. An empty (inert) marker is treated as absent.
 2. `TYPE previous` must be `none` or `string`. If the previous session is already gone **and** a marker from another attempt
    exists, the answer is `CONFLICT` (HTTP **409 `Session replacement conflict`**): two concurrent logins from the same cookie never
    produce two valid sessions; the loser gets no cookie and retries.
@@ -44,7 +55,10 @@ Real limits (availability, never unauthorised access):
 - If Redis keeps a command queued/in-flight beyond the client timeout and the verification also cannot reach Redis, the
   command may be applied *after* the 503: the previous session is gone and a new one exists that nobody knows (no cookie was
   issued). The user simply logs in again; the orphan expires at the absolute TTL.
-- If the undo is impossible (e.g. ACL denies `DEL`, `UNLINK` and `SET` at once) an unreachable orphan key can remain until its TTL.
+- If the undo is impossible (e.g. ACL denies `DEL`, `UNLINK` and `SET` at once) the state is **indeterminate**: an unreachable orphan
+  NEW key and this attempt's marker remain (until the TTL / 120 s), the PREVIOUS session is still valid, the answer is `503`
+  (`compensation_failed`, warning `session_compensation_failed`) and **never** a success - not even if ioredis resends the command
+  (the resend sees PREVIOUS still present and refuses). Once removal works again, a resend or a new login clears what is provably this attempt's.
 - The marker keys (`monitorae:session-replaced:*`) live at most 120 s, hold only a hash, and are **not** matched by the
   global-revocation pattern `monitorae:session:*` (they cannot authenticate anyone).
 - Everything above relies on Redis being a single logical instance (no cluster/failover guarantees were assumed or tested).

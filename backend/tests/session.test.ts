@@ -127,6 +127,11 @@ describe('session store', () => {
       ['ERR_GUARD_COMPENSATED', 'guard_failed_compensated'],
       ['ERR_DEL_COMPENSATED', 'revoke_failed_compensated'],
       ['ERR_COMP', 'compensation_failed'],
+      ['ERR_REPLAY_GONE', 'replay_revoked'],
+      ['ERR_REPLAY_INCOMPLETE', 'replay_incomplete'],
+      ['ERR_REPLAY_INCONSISTENT', 'state_inconsistent'],
+      ['ERR_INCONSISTENT', 'state_inconsistent'],
+      ['ERR_REPLAY_READ', 'rejected'],
       ['something-unknown', 'rejected'],
     ]
 
@@ -149,5 +154,39 @@ describe('session store', () => {
     const down = createSessionStore({ redis: failingRedis() as never, ttlSeconds: 60, verifyDelaysMs: [0] })
     await assert.rejects(down.replace('u1', 'A'.repeat(43)), (e: unknown) => e instanceof SessionStoreUnavailableError && e.reason === 'unverified')
     await assert.rejects(down.replace('u1', undefined), (e: unknown) => e instanceof SessionStoreUnavailableError && e.reason === 'unverified')
+  })
+})
+
+describe('store cleanup never removes a key that is not provably this attempt\'s (unit, scripted fake)', () => {
+  // Erro de transporte na troca + releitura que dá o veredito 'inconsistent' (nova presente, anterior ainda presente).
+  const run = async (valueAtCleanup: (ownPayload: string) => string | null) => {
+    const unlinked: string[] = []
+    const NOW = 5_000
+    const own = JSON.stringify({ userId: 'u1', createdAt: NOW, expiresAt: NOW + 60_000 })
+    const redis = {
+      set: async () => 'OK',
+      get: async () => valueAtCleanup(own),
+      del: async () => 1,
+      unlink: async (key: string) => (unlinked.push(key), 1),
+      mget: async () => [own, own, null], // nova válida + anterior presente + sem marcador -> 'inconsistent'
+      replaceSession: async () => {
+        throw new Error('connection lost')
+      },
+    }
+    const store = createSessionStore({ redis: redis as never, ttlSeconds: 60, now: () => NOW, verifyDelaysMs: [0] })
+
+    await assert.rejects(store.replace('u1', 'A'.repeat(43)), (e: unknown) => e instanceof SessionStoreUnavailableError && e.reason === 'inconsistent')
+
+    return unlinked
+  }
+
+  it('removes the NEW key when its content is exactly this attempt\'s payload', async () => {
+    assert.equal((await run((own) => own)).length, 1)
+  })
+
+  it('does NOT remove a key whose content differs (inconsistent or written by another operation)', async () => {
+    assert.deepEqual(await run(() => JSON.stringify({ userId: 'someone-else', createdAt: 1, expiresAt: 2 })), [])
+    assert.deepEqual(await run(() => ''), [])
+    assert.deepEqual(await run(() => null), [])
   })
 })

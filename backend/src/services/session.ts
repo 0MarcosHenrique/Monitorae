@@ -37,6 +37,9 @@ export type SessionFailureReason =
   | 'inconsistent' // verificação encontrou estado que não prova substituição completa
   | 'unverified' // erro de transporte e a verificação também falhou: resultado indeterminado
   | 'previous_invalid' // chave da sessão anterior com tipo inesperado
+  | 'replay_revoked' // reenvio de uma tentativa cuja sessão nova já não existe (revogada): nunca é recriada
+  | 'replay_incomplete' // reenvio com a sessão anterior ainda presente: a tentativa é desfeita, não é sucesso
+  | 'state_inconsistent' // chave nova com conteúdo que não é desta tentativa: nada é tocado
 
 export class SessionStoreUnavailableError extends Error {
   readonly reason: SessionFailureReason
@@ -59,15 +62,24 @@ export class SessionReplacementConflictError extends Error {
 /**
  * Troca atômica de sessão (executa dentro do Redis, sem intercalação com outros comandos).
  *
- * IMPORTANTE: scripts Lua NÃO têm rollback. Cada comando usa redis.pcall e o resultado é conferido; se o
- * passo 3 falhar depois do passo 1 já ter gravado, o script DESFAZ explicitamente o que gravou e confirma
- * que desfez. Se nem desfazer for possível, devolve ERR_COMP (e o estado não é mascarado como sucesso).
+ * IMPORTANTE: scripts Lua NÃO têm rollback. Cada comando usa redis.pcall e o resultado é conferido; se um passo
+ * falhar depois de outro já ter gravado, o script DESFAZ explicitamente o que gravou e confirma que desfez.
+ * Se nem desfazer for possível, devolve ERR_COMP (nunca mascarado como sucesso).
  *
  * KEYS[1] sessão nova | KEYS[2] sessão anterior | KEYS[3] marcador de substituição da anterior
  * ARGV[1] payload JSON | ARGV[2] TTL da sessão | ARGV[3] sha256 da sessão nova | ARGV[4] TTL do marcador
  *
+ * O MARCADOR APENAS IDENTIFICA A TENTATIVA; não é prova de sucesso. Um reenvio (marcador == hash desta tentativa)
+ * só devolve OK se, NA MESMA execução atômica, a sessão nova tem exatamente o payload desta tentativa E a anterior
+ * não existe mais. Qualquer outro estado é falha explícita:
+ *   nova ausente + anterior ausente   -> ERR_REPLAY_GONE (revogada; nunca é recriada)
+ *   anterior ainda presente           -> ERR_REPLAY_INCOMPLETE (desfaz o que é comprovadamente desta tentativa)
+ *   nova com payload divergente       -> ERR_REPLAY_INCONSISTENT (nada é tocado)
+ * A sessão nova só é removida se o seu conteúdo for EXATAMENTE o payload desta tentativa.
+ *
  * Retornos: OK | OK_NO_PREVIOUS | CONFLICT | ERR_PREVIOUS_TYPE | ERR_EXISTS | ERR_SET | ERR_GUARD |
- *           ERR_GUARD_COMPENSATED | ERR_DEL_COMPENSATED | ERR_COMP
+ *           ERR_GUARD_COMPENSATED | ERR_DEL_COMPENSATED | ERR_COMP | ERR_INCONSISTENT |
+ *           ERR_REPLAY_GONE | ERR_REPLAY_INCOMPLETE | ERR_REPLAY_INCONSISTENT | ERR_REPLAY_READ
  */
 export const REPLACE_SESSION_SCRIPT = `
 local newKey, prevKey, guardKey = KEYS[1], KEYS[2], KEYS[3]
@@ -77,6 +89,7 @@ local function failed(r)
   return type(r) == 'table' and r.err ~= nil
 end
 
+-- Remove a chave e CONFIRMA (UNLINK, depois DEL, depois marca inerte vazia de 1 ms).
 local function undo(key)
   local r = redis.pcall('UNLINK', key)
   if failed(r) then r = redis.pcall('DEL', key) end
@@ -86,34 +99,67 @@ local function undo(key)
   return v == false or v == ''
 end
 
+-- Desfaz a sessão nova SÓ se o conteúdo for exatamente o payload desta tentativa.
+-- 'gone' (ausente/inerte ou removida e confirmada) | 'foreign' (conteúdo de outra origem: não toca) | 'failed'
+local function undoNew()
+  local cur = redis.pcall('GET', newKey)
+  if failed(cur) then return 'failed' end
+  if cur == false or cur == '' then return 'gone' end
+  if cur ~= payload then return 'foreign' end
+  if undo(newKey) then return 'gone' end
+  return 'failed'
+end
+
+-- Remove o marcador SÓ se ele identifica esta tentativa.
+local function undoMarker()
+  local cur = redis.pcall('GET', guardKey)
+  if failed(cur) then return false end
+  if cur ~= newHash then return true end
+  return undo(guardKey)
+end
+
+local function compensate(okStatus)
+  local n = undoNew()
+  undoMarker()
+  if n == 'gone' then return okStatus end
+  if n == 'foreign' then return 'ERR_INCONSISTENT' end
+  return 'ERR_COMP'
+end
+
 local guard = redis.pcall('GET', guardKey)
 if failed(guard) then return 'ERR_GUARD' end
-if guard == newHash then return 'OK' end
+
+if guard == newHash then
+  -- Reenvio da mesma tentativa: o veredito vem do estado REAL, nunca do marcador.
+  local cur = redis.pcall('GET', newKey)
+  local prevState = redis.pcall('TYPE', prevKey)
+  if failed(cur) or failed(prevState) then return 'ERR_REPLAY_READ' end
+  if type(prevState) == 'table' then prevState = prevState.ok end
+  local newMissing = (cur == false or cur == '')
+  if not newMissing and cur ~= payload then return 'ERR_REPLAY_INCONSISTENT' end
+  if prevState == 'none' then
+    if newMissing then return 'ERR_REPLAY_GONE' end
+    return 'OK'
+  end
+  return compensate('ERR_REPLAY_INCOMPLETE')
+end
 
 local prevType = redis.pcall('TYPE', prevKey)
 if failed(prevType) then return 'ERR_PREVIOUS_TYPE' end
 if type(prevType) == 'table' then prevType = prevType.ok end
 if prevType ~= 'none' and prevType ~= 'string' then return 'ERR_PREVIOUS_TYPE' end
-if prevType == 'none' and guard ~= false then return 'CONFLICT' end
+if prevType == 'none' and guard ~= false and guard ~= '' then return 'CONFLICT' end
 
 local set = redis.pcall('SET', newKey, payload, 'EX', ttl, 'NX')
 if failed(set) then return 'ERR_SET' end
 if not set then return 'ERR_EXISTS' end
 
 local g = redis.pcall('SET', guardKey, newHash, 'EX', guardTtl)
-if failed(g) then
-  if undo(newKey) then return 'ERR_GUARD_COMPENSATED' end
-  return 'ERR_COMP'
-end
+if failed(g) then return compensate('ERR_GUARD_COMPENSATED') end
 
 if prevType == 'string' then
   local d = redis.pcall('DEL', prevKey)
-  if failed(d) then
-    local newGone = undo(newKey)
-    undo(guardKey)
-    if newGone then return 'ERR_DEL_COMPENSATED' end
-    return 'ERR_COMP'
-  end
+  if failed(d) then return compensate('ERR_DEL_COMPENSATED') end
   return 'OK'
 end
 
@@ -245,10 +291,15 @@ export const createSessionStore = ({ redis, ttlSeconds, now = Date.now, onWarnin
     return { sessionId, expiresAt: data.expiresAt }
   }
 
-  // Remoção de melhor esforço de uma chave nova que não deve sobreviver (nunca lança).
-  const discard = async (key: string) => {
+  // Remoção de melhor esforço da chave nova, SÓ se o conteúdo for exatamente o desta tentativa. Uma chave com outro
+  // conteúdo (inconsistente ou de outra operação) nunca é apagada. O id é aleatório de 256 bits e só esta tentativa o
+  // conhece, então não há outro escritor legítimo entre o GET e o UNLINK (o único é o reenvio da própria tentativa,
+  // que grava o mesmo payload). Nunca lança.
+  const discardOwned = async (key: string, payload: string) => {
     try {
-      await redis.unlink(key)
+      if ((await redis.get(key)) === payload) {
+        await redis.unlink(key)
+      }
     } catch {
       // melhor esforço: a chave é inalcançável (ninguém conhece o id) e expira no TTL
     }
@@ -289,7 +340,7 @@ export const createSessionStore = ({ redis, ttlSeconds, now = Date.now, onWarnin
         }
 
         if (verdict === 'inconsistent') {
-          await discard(newKey)
+          await discardOwned(newKey, payload)
         }
 
         throw new SessionStoreUnavailableError(verdict === 'not-applied' ? 'not_applied' : verdict === 'unverified' ? 'unverified' : 'inconsistent')
@@ -315,7 +366,7 @@ export const createSessionStore = ({ redis, ttlSeconds, now = Date.now, onWarnin
       }
 
       if (verdict === 'inconsistent') {
-        await discard(newKey)
+        await discardOwned(newKey, payload)
       }
 
       throw new SessionStoreUnavailableError(verdict === 'not-applied' ? 'not_applied' : verdict === 'unverified' ? 'unverified' : 'inconsistent')
@@ -339,8 +390,18 @@ export const createSessionStore = ({ redis, ttlSeconds, now = Date.now, onWarnin
         throw new SessionStoreUnavailableError('revoke_failed_compensated')
       case 'ERR_COMP':
         onWarning?.('session_compensation_failed', {})
-        await discard(newKey)
+        await discardOwned(newKey, payload)
         throw new SessionStoreUnavailableError('compensation_failed')
+      case 'ERR_REPLAY_GONE':
+        throw new SessionStoreUnavailableError('replay_revoked')
+      case 'ERR_REPLAY_INCOMPLETE':
+        onWarning?.('session_replay_incomplete', {})
+        throw new SessionStoreUnavailableError('replay_incomplete')
+      case 'ERR_INCONSISTENT':
+      case 'ERR_REPLAY_INCONSISTENT':
+        onWarning?.('session_state_inconsistent', {})
+        throw new SessionStoreUnavailableError('state_inconsistent')
+      case 'ERR_REPLAY_READ':
       default:
         throw new SessionStoreUnavailableError('rejected')
     }

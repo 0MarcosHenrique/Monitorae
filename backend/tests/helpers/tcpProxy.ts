@@ -13,6 +13,8 @@ export type TcpProxy = {
   port: number
   arm: (fault: ProxyFault) => void
   fired: () => number
+  /** Derruba as conexões abertas (o ioredis reconecta e reenvia os comandos pendentes). */
+  killConnections: () => void
   close: () => Promise<void>
 }
 
@@ -103,6 +105,9 @@ export const startTcpProxy = async (targetPort: number): Promise<TcpProxy> => {
       armed = fault
     },
     fired: () => firedCount,
+    killConnections: () => {
+      for (const socket of sockets) socket.destroy()
+    },
     close: async () => {
       for (const socket of sockets) socket.destroy()
       await new Promise<void>((resolve) => server.close(() => resolve()))
