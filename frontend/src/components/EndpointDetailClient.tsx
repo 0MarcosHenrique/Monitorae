@@ -1,9 +1,9 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { RunCheckButton } from '@/components/RunCheckButton'
-import { authChangedEvent, clearAuthToken, endpointsChangedEvent, getAuthHeaders, getAuthToken } from '@/lib/authToken'
+import { apiFetch, authChangedEvent, endpointsChangedEvent, isStaleSessionError } from '@/lib/api'
 
 type HealthCheck = {
   id: string
@@ -52,26 +52,14 @@ type ApiResponse = {
   error: unknown
 }
 
-const apiBaseUrl =
-  process.env.NEXT_PUBLIC_BACKEND_URL ||
-  'http://localhost:3001'
-
 type LoadResult = { endpoint: Endpoint | null; error: string | null }
 
 async function getEndpoint(id: string): Promise<LoadResult> {
-  if (!getAuthToken()) {
-    return { endpoint: null, error: 'Sign in to view this endpoint.' }
-  }
-
   try {
-    const response = await fetch(`${apiBaseUrl}/api/endpoints/${id}`, {
-      cache: 'no-store',
-      headers: getAuthHeaders(),
-    })
+    const response = await apiFetch(`/api/endpoints/${id}`)
 
     if (response.status === 401) {
-      clearAuthToken()
-      return { endpoint: null, error: 'Your session expired. Sign in again.' }
+      return { endpoint: null, error: 'Sign in to view this endpoint.' }
     }
 
     if (response.status === 404) {
@@ -90,6 +78,10 @@ async function getEndpoint(id: string): Promise<LoadResult> {
 
     return { endpoint: payload.data, error: null }
   } catch (error) {
+    if (isStaleSessionError(error)) {
+      throw error
+    }
+
     return {
       endpoint: null,
       error: error instanceof Error ? error.message : 'Could not connect to API',
@@ -148,19 +140,39 @@ export function EndpointDetailClient({ id }: { id: string }) {
     loading: true,
   })
 
+  // Só a resposta da requisição mais recente pode atualizar a tela.
+  const latestRequest = useRef(0)
+
   const load = useCallback(async () => {
-    const result = await getEndpoint(id)
-    setState({ ...result, loading: false })
+    const requestId = ++latestRequest.current
+
+    try {
+      const result = await getEndpoint(id)
+
+      if (requestId === latestRequest.current) {
+        setState({ ...result, loading: false })
+      }
+    } catch (error) {
+      if (!isStaleSessionError(error)) {
+        throw error
+      }
+    }
   }, [id])
 
   useEffect(() => {
     void load()
 
-    window.addEventListener(authChangedEvent, load)
+    // Troca de conta/login/logout: descarta imediatamente os dados exibidos e recarrega.
+    const handleAuthChanged = () => {
+      setState({ endpoint: null, error: null, loading: true })
+      void load()
+    }
+
+    window.addEventListener(authChangedEvent, handleAuthChanged)
     window.addEventListener(endpointsChangedEvent, load)
 
     return () => {
-      window.removeEventListener(authChangedEvent, load)
+      window.removeEventListener(authChangedEvent, handleAuthChanged)
       window.removeEventListener(endpointsChangedEvent, load)
     }
   }, [load])

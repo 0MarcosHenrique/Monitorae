@@ -49,7 +49,7 @@ Do **not** run `docker compose down -v` and do not delete the volume: that destr
    ```
 
    Redis has no persistent volume, so it simply starts with the new password; the scheduler re-creates the
-   repeatable jobs at boot. Existing login tokens stop working after `AUTH_TOKEN_SECRET` changes: log in again.
+   repeatable jobs at boot. Changing `AUTH_TOKEN_SECRET` invalidates CSRF tokens (the frontend refetches them). Sessions live in Redis (`monitorae:session:*`); to force every user to log in again, delete those keys.
 
 6. **Verify**: `curl http://localhost:3001/health`, log in, and confirm your monitors are still listed.
 

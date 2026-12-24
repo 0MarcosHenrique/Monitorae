@@ -2,11 +2,7 @@
 
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
-import { emitEndpointsChanged, getAuthHeaders } from '@/lib/authToken'
-
-const apiBaseUrl =
-  process.env.NEXT_PUBLIC_BACKEND_URL ||
-  'http://localhost:3001'
+import { apiFetch, emitEndpointsChanged, isStaleSessionError } from '@/lib/api'
 
 type RunCheckButtonProps = {
   endpointId: string
@@ -22,12 +18,8 @@ export function RunCheckButton({ endpointId }: RunCheckButtonProps) {
 
     startTransition(async () => {
       try {
-        const response = await fetch(`${apiBaseUrl}/api/endpoints/${endpointId}/check`, {
+        const response = await apiFetch(`/api/endpoints/${endpointId}/check`, {
           method: 'POST',
-          headers: {
-            ...getAuthHeaders(),
-            'Content-Type': 'application/json',
-          },
           body: JSON.stringify({}),
         })
         const body = await response.json()
@@ -39,7 +31,8 @@ export function RunCheckButton({ endpointId }: RunCheckButtonProps) {
 
         emitEndpointsChanged()
         router.refresh()
-      } catch {
+      } catch (err) {
+        if (isStaleSessionError(err)) return
         setError('Check failed')
       }
     })

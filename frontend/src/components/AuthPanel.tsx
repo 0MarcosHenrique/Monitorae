@@ -1,11 +1,7 @@
 'use client'
 
 import { FormEvent, useEffect, useState, useTransition } from 'react'
-import { clearAuthToken, getAuthHeaders, getAuthToken, setAuthToken } from '@/lib/authToken'
-
-const apiBaseUrl =
-  process.env.NEXT_PUBLIC_BACKEND_URL ||
-  'http://localhost:3001'
+import { apiFetch, isStaleSessionError, markAuthChanged, markSessionConfirmed, sessionExpiredEvent } from '@/lib/api'
 
 type AuthMode = 'login' | 'register'
 
@@ -19,14 +15,7 @@ type AuthResponse = {
   success: boolean
   data: {
     user: AuthUser
-    token: string
   }
-  error: unknown
-}
-
-type MeResponse = {
-  success: boolean
-  data: AuthUser
   error: unknown
 }
 
@@ -36,25 +25,34 @@ export function AuthPanel() {
   const [message, setMessage] = useState('')
   const [isPending, startTransition] = useTransition()
 
+  // A sessão vive num cookie HttpOnly: a única forma de saber se há login é perguntar ao servidor.
   useEffect(() => {
-    const token = getAuthToken()
+    let cancelled = false
 
-    if (!token) {
-      return
+    apiFetch('/api/auth/me')
+      .then((response) => (response.ok ? (response.json() as Promise<AuthResponse>) : null))
+      .then((body) => {
+        if (cancelled || !body?.success) {
+          return
+        }
+
+        markSessionConfirmed()
+        setUser(body.data.user)
+      })
+      .catch(() => undefined)
+
+    const handleExpired = () => {
+      setUser(null)
+      setMessage('Your session expired. Sign in again.')
+      markAuthChanged(false)
     }
 
-    fetch(`${apiBaseUrl}/api/auth/me`, {
-      headers: getAuthHeaders(),
-    })
-      .then((response) => response.json())
-      .then((body: MeResponse) => {
-        if (body.success) {
-          setUser(body.data)
-        } else {
-          clearAuthToken()
-        }
-      })
-      .catch(() => clearAuthToken())
+    window.addEventListener(sessionExpiredEvent, handleExpired)
+
+    return () => {
+      cancelled = true
+      window.removeEventListener(sessionExpiredEvent, handleExpired)
+    }
   }, [])
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -72,11 +70,8 @@ export function AuthPanel() {
 
     startTransition(async () => {
       try {
-        const response = await fetch(`${apiBaseUrl}/api/auth/${mode}`, {
+        const response = await apiFetch(`/api/auth/${mode}`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
           body: JSON.stringify(payload),
         })
         const body = (await response.json()) as AuthResponse
@@ -86,20 +81,37 @@ export function AuthPanel() {
           return
         }
 
-        setAuthToken(body.data.token)
         setUser(body.data.user)
         form.reset()
         setMessage('Authenticated.')
-      } catch {
+        // Nova sessão: descarta token CSRF e respostas em voo da conta anterior e recarrega o painel.
+        markAuthChanged(true)
+      } catch (err) {
+        if (isStaleSessionError(err)) return
         setMessage('Could not connect to auth API.')
       }
     })
   }
 
   function handleLogout() {
-    clearAuthToken()
-    setUser(null)
     setMessage('')
+
+    startTransition(async () => {
+      try {
+        const response = await apiFetch('/api/auth/logout', { method: 'POST' })
+
+        if (!response.ok) {
+          setMessage('Could not log out. Try again.')
+          return
+        }
+
+        setUser(null)
+        markAuthChanged(false)
+      } catch (err) {
+        if (isStaleSessionError(err)) return
+        setMessage('Could not log out. Try again.')
+      }
+    })
   }
 
   return (
@@ -110,7 +122,7 @@ export function AuthPanel() {
       </div>
 
       {user ? (
-        <button className="secondary-button" onClick={handleLogout} type="button">
+        <button className="secondary-button" disabled={isPending} onClick={handleLogout} type="button">
           Logout
         </button>
       ) : (

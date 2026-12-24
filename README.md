@@ -15,8 +15,8 @@ The goal is to provide a practical dashboard where users can register endpoints,
 - Edit endpoint configuration from the dashboard.
 - Inspect endpoint details with latency history, alerts and incidents.
 - Send configurable alerts through Discord, Telegram or SMTP email.
-- Register/login users with bearer-token authentication.
-- Use the dashboard account panel to login/register and send authenticated requests.
+- Register/login users with server-side sessions (opaque id in an HttpOnly cookie, stored hashed in Redis).
+- Use the dashboard account panel to login/register/logout; every request is session-authenticated and CSRF-protected.
 - Docker Compose setup for local development.
 
 ## Tech Stack
@@ -58,10 +58,12 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"   # run
 ```
 
 - `AUTH_TOKEN_SECRET`: 32+ random bytes (64 hex characters). Defaults and placeholders are rejected.
-  **Changing it invalidates every issued token; users must log in again.**
+  It also derives the CSRF/cookie-signing keys. **Changing it invalidates CSRF tokens; to revoke sessions flush the `monitorae:session:*` keys.**
+- `AUTH_TOKEN_TTL_SECONDS`: absolute session lifetime in seconds (default 7 days). Sessions are never renewed by use.
 - `POSTGRES_USER` / `POSTGRES_PASSWORD` / `REDIS_PASSWORD`: Redis authentication is mandatory.
 - `CORS_ORIGINS`: explicit list of allowed frontend origins (no wildcard). Defaults to `http://localhost:3000`
-  in development; **required** when `NODE_ENV=production` (use your real `https://` origin).
+  in development; **required** when `NODE_ENV=production` (use your real `https://` origin; `http://` is rejected in production
+  because session cookies are `Secure`).
 - `PORT`: optional backend port (1-65535, default 3001).
 
 Network exposure: Redis is not published to the host. PostgreSQL is published only on `127.0.0.1`
@@ -129,15 +131,21 @@ npm run dev
 
 Auth base URL: `http://localhost:3001/api/auth`
 
-- `POST /register` - create a user and return an auth token
-- `POST /login` - authenticate and return an auth token
-- `GET /me` - return the current user from `Authorization: Bearer <token>`
+- `GET /csrf` - issue a CSRF token (returned in the body; its secret is kept in an HttpOnly cookie)
+- `POST /register` - create a user and open a session (sets the HttpOnly session cookie)
+- `POST /login` - authenticate and open a new session
+- `POST /logout` - revoke the session on the server and clear the cookie (idempotent)
+- `GET /me` - return the current user from the session cookie
+
+Every `POST`/`PUT`/`PATCH`/`DELETE` under `/api` (including login, register and logout) must send the
+`X-CSRF-Token` header and, when the browser sends `Origin`, that origin must be in `CORS_ORIGINS`.
+See [docs/authentication.md](docs/authentication.md).
 
 Base URL: `http://localhost:3001/api/endpoints`
 
 - `GET /` - list active endpoints
 - `GET /:id` - get one endpoint with recent checks
-- `POST /` - create an endpoint and schedule checks. If `userId` is omitted, the API uses a demo user.
+- `POST /` - create an endpoint owned by the authenticated user (a `userId` in the body is ignored) and schedule checks.
 - `POST /:id/check` - run an immediate health check
 - `PUT /:id` - update an endpoint and reschedule checks
 - `DELETE /:id` - soft-delete an endpoint and remove its scheduled job
