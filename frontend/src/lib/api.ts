@@ -5,9 +5,14 @@
  * - O token CSRF fica apenas em memória, nunca em localStorage/sessionStorage.
  * - "Época": cada login/logout/expiração/troca de conta (nesta aba ou em outra) incrementa a época; respostas de
  *   requisições iniciadas antes da troca são descartadas (StaleSessionError) e não atualizam a tela.
- * - "Contexto": o servidor devolve um identificador derivado (HMAC) da sessão atual. Toda requisição autenticada o
- *   envia em `X-Auth-Context`; se a sessão mudou (outra aba, logout, outro usuário) o servidor responde 409 antes de
- *   executar qualquer handler. O retry de CSRF reenvia o contexto ORIGINAL, então nunca executa sob outra conta.
+ * - "Contexto": o servidor devolve um identificador derivado (HMAC) da sessão atual (login/registro/`GET /me`). Toda
+ *   requisição privada (`/api/endpoints*`) o envia em `X-Auth-Context` e o servidor o EXIGE: ausente = 428, divergente
+ *   (outra aba, logout, outro usuário) = 409, ambos antes de qualquer handler. O retry de CSRF reenvia o contexto
+ *   ORIGINAL, então nunca executa sob outra conta.
+ * - "Identidade": 'unresolved' (recarga/primeira carga: ainda não sabemos o contexto), 'resolved' ou 'stale' (outra aba
+ *   mudou a autenticação ou o servidor recusou o contexto). Operações privadas ESPERAM `GET /me` (compartilhado por
+ *   todos os consumidores) antes de sair; nunca se envia mutação com contexto nulo/desconhecido: sem sessão a
+ *   chamada falha localmente com 401, sem rede. Uma mutação iniciada sob identidade obsoleta é cancelada, não reenviada.
  * - Abas: BroadcastChannel avisa as outras abas que "algo mudou" (sem cookies, ids, tokens, senhas ou dados).
  *   Sem BroadcastChannel o comportamento continua seguro (409 do servidor + revalidação ao voltar à aba).
  */
@@ -22,6 +27,7 @@ export const sessionConflictEvent = 'monitorae:session-conflict'
 
 const CSRF_ERROR = 'Invalid or missing CSRF token'
 const CONTEXT_ERROR = 'Session context changed'
+const CONTEXT_REQUIRED_ERROR = 'Session context required'
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const CHANNEL_NAME = 'monitorae-auth'
 const CHANNEL_MESSAGE_TYPE = 'monitorae:auth-changed'
@@ -56,6 +62,16 @@ export class StaleSessionError extends Error {
 
 export const isStaleSessionError = (error: unknown): error is StaleSessionError => error instanceof StaleSessionError
 
+export type IdentityState = 'unresolved' | 'resolved' | 'stale'
+
+export type IdentityResult<TUser = unknown> = {
+  /** Usuário atual segundo o servidor (null = sem sessão). */
+  user: TUser | null
+  contextId: string | null
+  /** true quando esta consulta mudou a identidade que a aba acreditava ter (a UI deve recarregar). */
+  changed: boolean
+}
+
 export const createApiClient = (deps: ApiClientDeps) => {
   const { baseUrl, fetchImpl, events } = deps
 
@@ -63,6 +79,9 @@ export const createApiClient = (deps: ApiClientDeps) => {
   let epoch = 0
   /** Contexto (derivado, não secreto) da sessão que esta aba acredita estar ativa. null = sem sessão. */
   let contextId: string | null = null
+  let identity: IdentityState = 'unresolved'
+  let knownUser: unknown = null
+  let identityInflight: Promise<IdentityResult> | null = null
   const tabId = deps.randomId()
 
   deps.removeLegacyToken()
@@ -79,20 +98,19 @@ export const createApiClient = (deps: ApiClientDeps) => {
   const getSessionEpoch = () => epoch
   const getContextId = () => contextId
 
-  /** Confirma o contexto informado pelo servidor sem reiniciar a tela (ex.: GET /me na carga inicial). */
-  const setContext = (next: string | null) => {
-    contextId = next
-  }
+  const getIdentityState = () => identity
 
   /**
    * Aplica uma mudança de autenticação nesta aba: invalida token CSRF e respostas em voo e manda a UI limpar
    * os dados privados. `broadcast: true` só para mudanças originadas aqui; mudanças vindas de outra aba
    * (ou da revalidação) nunca são retransmitidas, o que evita laços entre abas.
    */
-  const markAuthChanged = (nextContext: string | null, { broadcast = true }: { broadcast?: boolean } = {}) => {
+  const markAuthChanged = (nextContext: string | null, { broadcast = true, user }: { broadcast?: boolean; user?: unknown } = {}) => {
     epoch += 1
     csrfToken = null
     contextId = nextContext
+    identity = 'resolved'
+    knownUser = nextContext === null ? null : (user !== undefined ? user : null)
     emit(authChangedEvent)
 
     if (broadcast && channel) {
@@ -117,10 +135,15 @@ export const createApiClient = (deps: ApiClientDeps) => {
     }
 
     // Outra aba mudou a autenticação. Mantém o contexto antigo (o servidor passa a recusá-lo com 409 até a
-    // revalidação), descarta respostas em voo e token CSRF, limpa a tela e pede a revalidação de /me.
-    // Não retransmite.
+    // revalidação), marca a identidade como obsoleta (próxima operação privada revalida antes de sair), descarta
+    // respostas em voo e token CSRF, limpa a tela e pede a revalidação de /me. Não retransmite.
     epoch += 1
     csrfToken = null
+
+    if (identity === 'resolved') {
+      identity = 'stale'
+    }
+
     emit(authChangedEvent)
     emit(authResyncEvent)
   }
@@ -153,6 +176,72 @@ export const createApiClient = (deps: ApiClientDeps) => {
     }
   }
 
+  /**
+   * GET /api/auth/me compartilhado (uma única requisição em voo para todos os consumidores). Se a época mudar durante a
+   * consulta (login/logout aqui ou aviso de outra aba), a resposta pode ser de uma sessão antiga: consulta de novo.
+   * Falha de rede/503 lança e deixa o estado como estava (a próxima operação tenta outra vez).
+   */
+  const ensureIdentity = <TUser = unknown>({ force = false }: { force?: boolean } = {}): Promise<IdentityResult<TUser>> => {
+    if (!force && identity === 'resolved') {
+      return Promise.resolve({ user: knownUser as TUser | null, contextId, changed: false })
+    }
+
+    if (identityInflight) {
+      return identityInflight as Promise<IdentityResult<TUser>>
+    }
+
+    const run = async (): Promise<IdentityResult> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const startedAtEpoch = epoch
+        const response = await fetchImpl(`${baseUrl}/api/auth/me`, { credentials: 'include', cache: 'no-store' })
+        let user: unknown = null
+        let nextContext: string | null = null
+
+        if (response.ok) {
+          const body = (await response.json()) as { success?: boolean; data?: { user?: unknown; contextId?: string | null } }
+
+          if (!body.success || !body.data?.user || typeof body.data.contextId !== 'string') {
+            throw new Error('Unexpected identity response')
+          }
+
+          user = body.data.user
+          nextContext = body.data.contextId
+        } else if (response.status !== 401) {
+          throw new Error('Identity unavailable')
+        }
+
+        if (epoch !== startedAtEpoch) {
+          continue
+        }
+
+        const wasUnresolved = identity === 'unresolved'
+        const changed = !wasUnresolved && (nextContext !== contextId || (user as { id?: string } | null)?.id !== (knownUser as { id?: string } | null)?.id)
+
+        contextId = nextContext
+        knownUser = user
+        identity = 'resolved'
+
+        if (changed) {
+          // Outra aba trocou de sessão/conta: invalida token CSRF e respostas em voo e manda a UI limpar o que mostrava.
+          epoch += 1
+          csrfToken = null
+          emit(authChangedEvent)
+        }
+
+        return { user, contextId: nextContext, changed }
+      }
+
+      throw new Error('Identity changed repeatedly while being resolved')
+    }
+
+    const promise = run().finally(() => {
+      identityInflight = null
+    })
+    identityInflight = promise
+
+    return promise as Promise<IdentityResult<TUser>>
+  }
+
   // login/register/csrf/me não carregam contexto: criam ou consultam a identidade.
   const carriesContext = (path: string) => !path.startsWith('/api/auth/') || path === '/api/auth/logout'
 
@@ -174,15 +263,43 @@ export const createApiClient = (deps: ApiClientDeps) => {
     return fetchImpl(`${baseUrl}${path}`, { ...init, method, headers, credentials: 'include', cache: 'no-store' })
   }
 
+  const unauthorizedLocally = () =>
+    new Response(JSON.stringify({ success: false, data: null, error: 'Unauthorized' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    })
+
   /**
    * fetch com credenciais, contexto de sessão, CSRF automático e descarte de respostas obsoletas.
    * Lança StaleSessionError quando a operação não deve (mais) valer: a sessão mudou durante a requisição,
-   * o servidor recusou o contexto, ou o retry de CSRF seria feito sob outra identidade.
+   * o servidor recusou o contexto (409) ou o exigiu (428), a identidade mudou antes de uma mutação sair, ou o retry
+   * de CSRF seria feito sob outra identidade.
    */
   const apiFetch = async (path: string, init: RequestInit = {}) => {
-    const startedAtEpoch = epoch
     const method = (init.method || 'GET').toUpperCase()
-    // Contexto capturado no INÍCIO: o retry reenvia o mesmo, nunca o atual.
+    const isPrivate = carriesContext(path) && path !== '/api/auth/logout'
+
+    if (isPrivate) {
+      // Nunca sai uma operação privada sem identidade resolvida.
+      if (identity === 'unresolved') {
+        await ensureIdentity()
+      } else if (identity === 'stale') {
+        const result = await ensureIdentity({ force: true })
+
+        if (result.changed && UNSAFE_METHODS.has(method)) {
+          emit(sessionConflictEvent)
+          throw new StaleSessionError('the identity changed before the operation was sent')
+        }
+      }
+
+      if (contextId === null) {
+        // Sem sessão: nada a enviar (e nunca uma mutação sem contexto).
+        return unauthorizedLocally()
+      }
+    }
+
+    const startedAtEpoch = epoch
+    // Contexto capturado DEPOIS da resolução e antes de enviar: o retry reenvia o mesmo, nunca o atual.
     const startedContext = carriesContext(path) ? contextId : null
 
     let response = await send(path, init, method, startedContext)
@@ -201,8 +318,14 @@ export const createApiClient = (deps: ApiClientDeps) => {
       throw new StaleSessionError()
     }
 
-    if ((await errorOf(response, 409)) === CONTEXT_ERROR) {
+    const contextError = (await errorOf(response, 409)) === CONTEXT_ERROR || (await errorOf(response, 428)) === CONTEXT_REQUIRED_ERROR
+
+    if (contextError) {
       // Esta aba estava desatualizada em relação ao navegador: nada foi executado. Revalida e pede nova ação.
+      if (identity === 'resolved') {
+        identity = 'stale'
+      }
+
       emit(sessionConflictEvent)
       emit(authResyncEvent)
       throw new StaleSessionError('the server rejected the session context')
@@ -211,6 +334,7 @@ export const createApiClient = (deps: ApiClientDeps) => {
     if (response.status === 401 && contextId !== null && carriesContext(path) && path !== '/api/auth/logout') {
       // Sessão expirou/foi revogada no servidor: a UI volta ao estado deslogado (sem laço de recarga).
       contextId = null
+      knownUser = null
       emit(sessionExpiredEvent)
     }
 
@@ -222,7 +346,8 @@ export const createApiClient = (deps: ApiClientDeps) => {
     emitEndpointsChanged,
     getSessionEpoch,
     getContextId,
-    setContext,
+    getIdentityState,
+    ensureIdentity,
     markAuthChanged,
     close: () => channel?.close?.(),
   }
@@ -263,5 +388,6 @@ export const apiFetch = browserClient.apiFetch
 export const emitEndpointsChanged = browserClient.emitEndpointsChanged
 export const getSessionEpoch = browserClient.getSessionEpoch
 export const getContextId = browserClient.getContextId
-export const setContext = browserClient.setContext
+export const getIdentityState = browserClient.getIdentityState
+export const ensureIdentity = browserClient.ensureIdentity
 export const markAuthChanged = browserClient.markAuthChanged

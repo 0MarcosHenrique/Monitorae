@@ -6,6 +6,7 @@ history are not touched. Redis data other than sessions (BullMQ queues, schedule
 
 ## What is removed
 Only keys matching `monitorae:session:*` (the SHA-256 of each session id; see `docs/authentication.md`).
+The short-lived replacement markers `monitorae:session-replaced:*` (<= 120 s, hash only, cannot authenticate anyone) are deliberately NOT matched by this pattern and expire by themselves.
 **Never use `FLUSHALL` or `FLUSHDB`**: they would also delete the BullMQ queues/repeatable jobs in the same Redis database.
 Avoid `KEYS` on a busy Redis; `--scan` iterates incrementally.
 

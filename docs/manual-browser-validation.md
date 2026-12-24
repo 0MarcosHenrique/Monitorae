@@ -38,8 +38,9 @@ Record results (browser/version, date) in the PR description.
 14. **Account switch (A -> B in tab 1):** tab 2 clears A's data at once and then shows B ("Signed in as B (changed in another tab)").
     Never a state where the header says A and the list belongs to B.
 15. **Stale tab acting:** in DevTools of tab 2, block `BroadcastChannel` (or set `window.BroadcastChannel = undefined` before load) and
-    repeat 14. Click "Run check"/"Create" in tab 2: the request must answer **409** (Network tab), nothing is created, and the panel
-    says "Your session changed in another tab. Nothing was sent...". After the message, tab 2 shows B.
+    repeat 14. Click "Run check"/"Create" in tab 2: nothing is created (the request is either **not sent** because the client
+    re-validates `/me` first, or answers **403/409**), and the panel says "Your session changed in another tab. Nothing was sent...".
+    After the message, tab 2 shows B.
 16. **In-flight response:** start "Run check" in tab 1 and log out right away: the dashboard stays empty (no late repaint).
 17. **Redis down (`docker compose stop redis`):** Logout -> message "Could not log out" and still signed in; Login -> "Service unavailable"
     and the previous session remains; `docker compose start redis` recovers. Register while Redis is down -> "Your account may have been
@@ -47,3 +48,15 @@ Record results (browser/version, date) in the PR description.
 18. **Network tab:** authenticated requests carry `X-Auth-Context`; login/register/me/csrf do not. The value is not the cookie.
 19. **Channel payload:** in tab 1 console run `new BroadcastChannel('monitorae-auth').onmessage = e => console.log(e.data)` in tab 2,
     log in/out in tab 1: only `{type, version, sender}` appears.
+
+## 01B.5 checks (real browser)
+20. **Reload with a session:** hard-reload the dashboard while signed in. In the Network tab the **first** private call
+    (`/api/endpoints`) must appear only AFTER a single `GET /api/auth/me`, and it carries `X-Auth-Context`. There must be no `428` and
+    exactly one `/me` even though the dashboard, the form and the account panel all load.
+21. **Reload signed out:** sign out, reload: `/me` answers 401 and **no** request to `/api/endpoints` is sent (the list stays empty/"sign in").
+    Try to create a monitor while signed out: no network request leaves; the form shows the usual error.
+22. **Missing context (curl or DevTools "copy as fetch" without the header):** `GET /api/endpoints` with the session cookie but no
+    `X-Auth-Context` -> **428**; with a wrong value -> **409**; without cookie -> **401**.
+23. **Two quick logins:** with the same browser, submit login twice at once (two tabs, same account): one succeeds, the other shows
+    "Another sign-in from this browser was in progress. Try again." and the browser ends with exactly one working session.
+24. **Redis ACL/partial failure** is covered by `tests/session-replace.integration.test.ts` on a disposable Redis; do not alter the dev Redis ACL.

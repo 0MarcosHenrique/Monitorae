@@ -9,19 +9,46 @@
 - **Fail closed:** if Redis is unreachable the API answers `503`; it never authorises from stale state.
 - **Central validation** (`middleware/requireAuth.ts`): cookie -> session -> user still exists (else the session is revoked)
   -> `request.userId`. The client can never choose the user id.
-- Login/register always create a **new** id (no session fixation) and replace the previous one of that browser
-  **atomically**: one Redis `MULTI/EXEC` does `SET new` + `DEL previous`. If it fails (Redis down, command refused) the API
-  answers **503**, sends **no cookie** and changes nothing: the browser keeps its previous session, no orphan is left, and the
-  failure is logged without secrets (`operation`, error type only). Only this browser's previous session is removed; other
-  devices keep theirs. Multiple concurrent sessions per user are allowed.
-  Ambiguous case (connection lost after `EXEC` but before the reply): the new session may exist while the browser never
-  received its id. Nobody knows that id, so it is unreachable and expires with the TTL; the previous session may already be gone
-  (the user just logs in again). There is no compensation step that could itself fail.
+- Login/register always create a **new** id (no session fixation) and replace the previous one of that browser with a
+  **Lua script run inside Redis** (`REPLACE_SESSION_SCRIPT` in `services/session.ts`). See "Session replacement" below for the
+  exact guarantees and limits. If replacement fails the API answers **503** (or **409** on a concurrent replacement), sends
+  **no cookie**, and the failure is logged without secrets (`operation`, `reason`, error type only). Only this browser's
+  previous session is removed; other devices keep theirs. Multiple concurrent sessions per user are allowed.
 - `POST /logout` revokes server-side and clears the cookie **only after** Redis confirmed the revocation; on failure it answers
   503, keeps the cookie and never reports a success that did not happen.
 - **Register is not transactional with Redis.** The user row is written to PostgreSQL first; if the session step then fails the
   API answers 503 *without rolling the account back*. Recovery: `POST /login` with the same credentials (registering again
   answers 409 and never creates a duplicate; `email` is unique). The UI tells the user the account may exist.
+
+## Session replacement (Lua) - what is and is not guaranteed
+Redis scripts are atomic (no other command runs in between) but **have no rollback**: a command that fails inside the script
+leaves earlier writes in place. The script therefore checks every result (`redis.pcall`) and **undoes explicitly**:
+
+1. `GET` the marker `monitorae:session-replaced:<sha256(previous id)>`; if it equals this attempt's hash the script already ran
+   (an automatic resend by ioredis after a reconnect) and answers `OK` again - it is **idempotent**.
+2. `TYPE previous` must be `none` or `string`. If the previous session is already gone **and** a marker from another attempt
+   exists, the answer is `CONFLICT` (HTTP **409 `Session replacement conflict`**): two concurrent logins from the same cookie never
+   produce two valid sessions; the loser gets no cookie and retries.
+3. `SET new EX ttl NX`, then `SET marker <hash of new> EX 120`, then `DEL previous`. If the marker or the `DEL` is refused,
+   the new key is removed (`UNLINK`, else `DEL`, else an inert empty value with a 1 ms TTL), the removal is **confirmed**, and the
+   previous session stays untouched (`503`, reason `revoke_failed_compensated`). If even that cannot be confirmed the script
+   answers `ERR_COMP`: the API logs `session_compensation_failed`, tries one more `UNLINK`, still answers `503` and never a success.
+
+Transport failures (timeout, dropped connection) are **ambiguous** - the script may or may not have run. The store then re-reads
+`new`, `previous` and the marker (`MGET`, up to 3 attempts) and only reports success when the new record is the expected one,
+the previous one is gone **and** the marker equals this attempt's hash (the mere existence of the new key proves nothing).
+Otherwise: nothing applied -> `503`; inconsistent -> the new key is discarded and `503`; verification itself failing -> `503`
+("unverified"). No cookie is ever issued without that confirmation.
+
+Real limits (availability, never unauthorised access):
+- If Redis keeps a command queued/in-flight beyond the client timeout and the verification also cannot reach Redis, the
+  command may be applied *after* the 503: the previous session is gone and a new one exists that nobody knows (no cookie was
+  issued). The user simply logs in again; the orphan expires at the absolute TTL.
+- If the undo is impossible (e.g. ACL denies `DEL`, `UNLINK` and `SET` at once) an unreachable orphan key can remain until its TTL.
+- The marker keys (`monitorae:session-replaced:*`) live at most 120 s, hold only a hash, and are **not** matched by the
+  global-revocation pattern `monitorae:session:*` (they cannot authenticate anyone).
+- Everything above relies on Redis being a single logical instance (no cluster/failover guarantees were assumed or tested).
+Tested against a real disposable Redis (ACL denial, TCP proxy for drops/delays, 50-round concurrency): `tests/session-replace.integration.test.ts`.
 
 ## Cookies
 | | development | production |
@@ -56,10 +83,17 @@ Every endpoint query filters by `userId` and `isActive`; PUT/DELETE enforce owne
 ## Identity consistency (tabs, retries)
 - `GET /me`, login and register return `contextId` = HMAC(server key, session id). It does not reveal the id, cannot
   authenticate anyone and changes with every new session.
-- The client sends it as `X-Auth-Context` on every authenticated request (including logout). Before any handler (and before the
-  CSRF check) the server compares it with the context of the *current cookie*; a mismatch (other account in another tab, logout
-  elsewhere, cookie gone) answers **409 `Session context changed`** and nothing runs. It is an extra precondition, never a
-  replacement for the cookie, CSRF or ownership checks, and it is optional so non-browser clients keep working.
+- **The context is mandatory on `/api/endpoints*`** (sent by the client as `X-Auth-Context`), evaluated after the session:
+  | situation | answer |
+  |---|---|
+  | no cookie / invalid or expired session (with or without the header) | **401** |
+  | valid session, header absent | **428 `Session context required`** |
+  | valid session, header does not match the cookie's session | **409 `Session context changed`** |
+  | valid session, matching header | normal CSRF/ownership/authorization flow |
+  Explicit exceptions: `POST /login`, `POST /register`, `GET /csrf` and `GET /me` (that is how the client learns the context).
+  `POST /logout` validates the header only when both a header and a cookie are present (mismatch -> 409, so a stale tab cannot log
+  out another account; no cookie -> idempotent 200). The CSRF check still runs first (403), so a stale tab usually sees 403, refreshes
+  its token and then gets the 409 on the retry with its original context. The context never replaces the cookie, CSRF or ownership.
 - CSRF retry: only on `403 Invalid or missing CSRF token` (raised before the handler), once, resending the **original**
   context. If the epoch or the context changed meanwhile the operation is cancelled (`StaleSessionError`) and the user must act again.
 - Tabs: `BroadcastChannel('monitorae-auth')` carries only `{type, version, sender}` (no cookies, ids, context, tokens, passwords or
@@ -69,9 +103,16 @@ Every endpoint query filters by `userId` and `isActive`; PUT/DELETE enforce owne
 
 ## Frontend
 `frontend/src/lib/api.ts`: `credentials: 'include'`, `cache: 'no-store'`, CSRF token in memory only, one retry on a stale
-CSRF token, and a *session epoch*: responses to requests started before a login/logout/expiry are discarded, and the
+CSRF token, an *identity state* (`unresolved` -> `resolved` -> `stale`) and a *session epoch*: responses to requests started before a login/logout/expiry are discarded, and the
 dashboard is cleared immediately on every account change. A one-time cleanup removes the legacy `monitorae.authToken`
 from `localStorage`.
+
+Identity initialisation: after a reload the context is unknown, so every private call (`/api/endpoints*`) first awaits **one shared**
+`GET /api/auth/me` (`ensureIdentity`, single-flight; an answer that crosses an auth change is discarded and asked again). Signed out
+-> the call fails locally with a synthetic 401 (no network, no CSRF token). A mutation is **never** sent with a null/unknown context.
+When another tab changes the authentication the identity becomes `stale`: the next call revalidates; reads continue under the new
+context, a mutation started under the old identity is **cancelled** (not re-sent) and the user acts again. A 409 or 428 from the server
+is treated the same way. If `/me` fails (503/network) nothing private is sent and the next call tries again.
 
 ## Migration note
 Bearer tokens issued by earlier versions stop working (no compatibility layer): users must log in again. User rows and

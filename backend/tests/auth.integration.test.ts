@@ -24,14 +24,22 @@ let rawRedis: Redis
 let prismaClient: typeof import('../src/lib/prisma').prisma
 let closeQueue: () => Promise<void>
 
-type Options = { body?: unknown; csrf?: boolean | string; origin?: string | null; headers?: Record<string, string> }
+type Options = { body?: unknown; csrf?: boolean | string; origin?: string | null; headers?: Record<string, string>; context?: string | null }
+
+// Rotas que NÃO exigem X-Auth-Context (é por elas que o contexto é emitido/descoberto).
+const CONTEXT_EXEMPT = /^\/api\/auth\/(login|register|csrf|me)(\?|$)/
 
 class Client {
   jar = new Map<string, string>()
   csrfToken = ''
+  // Como o frontend: guarda o contexto devolvido por register/login//me e o envia nas demais rotas.
+  contextId: string | null = null
 
-  async request(method: string, url: string, { body, csrf = true, origin = ORIGIN, headers = {} }: Options = {}) {
+  async request(method: string, url: string, { body, csrf = true, origin = ORIGIN, headers = {}, context }: Options = {}) {
     const requestHeaders: Record<string, string> = { ...headers }
+    const sentContext = context === undefined ? (CONTEXT_EXEMPT.test(url) ? null : this.contextId) : context
+
+    if (sentContext) requestHeaders['x-auth-context'] = sentContext
 
     if (origin) requestHeaders.origin = origin
     if (this.jar.size) requestHeaders.cookie = [...this.jar].map(([k, v]) => `${k}=${v}`).join('; ')
@@ -43,6 +51,12 @@ class Client {
     for (const cookie of response.cookies) {
       if (cookie.value === '' || cookie.maxAge === 0) this.jar.delete(cookie.name)
       else this.jar.set(cookie.name, cookie.value)
+    }
+
+    if (response.statusCode < 300 && /^\/api\/auth\/(login|register|me)(\?|$)/.test(url)) {
+      this.contextId = response.json().data?.contextId ?? this.contextId
+    } else if (response.statusCode < 300 && url.startsWith('/api/auth/logout')) {
+      this.contextId = null
     }
 
     return response

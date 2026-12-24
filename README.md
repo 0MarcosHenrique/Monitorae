@@ -141,7 +141,13 @@ Every `POST`/`PUT`/`PATCH`/`DELETE` under `/api` (including login, register and 
 `X-CSRF-Token` header and, when the browser sends `Origin`, that origin must be in `CORS_ORIGINS`.
 See [docs/authentication.md](docs/authentication.md).
 
+Concurrent logins from the same browser cookie: one wins, the other answers `409 Session replacement conflict` (no cookie) - retry.
+
 Base URL: `http://localhost:3001/api/endpoints`
+
+Every request under `/api/endpoints` must send the `X-Auth-Context` header (the `contextId` returned by `register`, `login` and
+`GET /me`): no/invalid session -> `401`, valid session without the header -> `428`, header of another session -> `409`.
+It never replaces the cookie, the CSRF token or ownership checks. `login`, `register`, `csrf` and `me` do not need it.
 
 - `GET /` - list active endpoints
 - `GET /:id` - get one endpoint with recent checks

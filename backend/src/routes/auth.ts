@@ -7,13 +7,14 @@ import {
   buildCookieOptions,
   clearSessionCookie,
   csrfUserInfo,
+  checkAuthContext,
   deriveContextId,
   readSessionCookie,
   setSessionCookie,
 } from '../lib/sessionCookie'
 import { RequireAuth } from '../middleware/requireAuth'
 import { hashPassword, verifyPassword } from '../services/auth'
-import { SessionStore, SessionStoreUnavailableError } from '../services/session'
+import { SessionReplacementConflictError, SessionStore, SessionStoreUnavailableError } from '../services/session'
 import { loginSchema, registerSchema } from '../validators/auth'
 
 type AuthRoutesOptions = {
@@ -36,8 +37,13 @@ const createSlug = (email: string) => {
 export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAuth, prisma }: AuthRoutesOptions) => {
   // Falhas de sessão (Redis) viram 503 e são registradas sem dados sensíveis (só operação e tipo de erro).
   const handleFailure = (reply: FastifyReply, err: unknown, operation: string, context: Record<string, unknown> = {}) => {
+    if (err instanceof SessionReplacementConflictError) {
+      fastify.log.info({ operation, ...context }, 'Concurrent session replacement rejected')
+      return sendError(reply, 'Session replacement conflict', 409)
+    }
+
     if (err instanceof SessionStoreUnavailableError) {
-      fastify.log.warn({ operation, ...context, ...describeError(err) }, 'Session operation failed')
+      fastify.log.warn({ operation, reason: err.reason, ...context, ...describeError(err) }, 'Session operation failed')
       return sendError(reply, 'Service unavailable', 503)
     }
 
@@ -45,8 +51,9 @@ export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAu
     return sendError(reply, 'Internal Server Error', 500)
   }
 
-  // Substitui, de forma atômica, a sessão anterior DESTE navegador pela nova. Só emite o cookie depois que o Redis
-  // confirmou a transação; se falhar, lança (503) sem cookie e sem alterar nenhuma sessão.
+  // Substitui a sessão anterior DESTE navegador pela nova (script Lua com compensação explícita). Só emite o cookie
+  // depois da confirmação; se falhar, lança (503/409) sem cookie. Duas trocas concorrentes da mesma sessão
+  // anterior: uma vence, a outra recebe 409.
   const startSession = async (request: Parameters<typeof readSessionCookie>[0], reply: FastifyReply, userId: string) => {
     const previous = readSessionCookie(request, config.session)
     const { sessionId } = await sessions.replace(userId, previous)
@@ -138,7 +145,13 @@ export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAu
     try {
       const sessionId = readSessionCookie(request, config.session)
 
+      // Logout só encerra a sessão do cookie. Se o cliente declarou um contexto e ele não é o da sessão atual
+      // (aba obsoleta após troca de conta), recusa com 409 para não encerrar a sessão de outra conta.
       if (sessionId) {
+        if (checkAuthContext(request, config.auth.secret, sessionId) === 'mismatch') {
+          return sendError(reply, 'Session context changed', 409)
+        }
+
         await sessions.revoke(sessionId)
       }
 

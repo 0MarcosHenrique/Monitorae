@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { describe, it } from 'node:test'
-import { createSessionStore, isWellFormedSessionId, SESSION_KEY_PREFIX, SessionStoreUnavailableError } from '../src/services/session'
+import { createSessionStore, isWellFormedSessionId, SESSION_KEY_PREFIX, SessionReplacementConflictError, SessionStoreUnavailableError } from '../src/services/session'
 
 // Redis falso em memória: só o necessário para o armazenamento de sessões.
 const fakeRedis = () => {
@@ -15,29 +15,25 @@ const fakeRedis = () => {
     },
     get: async (key: string) => data.get(key)?.value ?? null,
     del: async (key: string) => (data.delete(key) ? 1 : 0),
-    // MULTI/EXEC mínimo: executa na ordem; `failOn` simula comando recusado (a transação inteira aborta, nada muda).
-    multi: () => {
-      const ops: Array<() => void> = []
-      const chain = {
-        set: (key: string, value: string, _mode: string, ttl: number) => (ops.push(() => void data.set(key, { value, ttl })), chain),
-        del: (key: string) => (ops.push(() => void data.delete(key)), chain),
-        exec: async () => {
-          if (failOn.has('exec')) return [[new Error('EXECABORT'), null], [new Error('EXECABORT'), null]]
-          ops.forEach((op) => op())
-          return ops.map(() => [null, 'OK'])
-        },
-      }
-      return chain
+    unlink: async (key: string) => (data.delete(key) ? 1 : 0),
+    mget: async (...keys: string[]) => keys.map((key) => data.get(key)?.value ?? null),
+    // UNIDADE: simula só o CONTRATO de respostas do script (OK/CONFLICT/ERR_*). O comportamento real do script Lua
+    // (compensação, concorrência, ACL, quedas) é provado em tests/session-replace.integration.test.ts, em Redis real.
+    replaceSession: async (newKey: string, previousKey: string, _guardKey: string, payload: string, ttl: number) => {
+      if (scripted.status !== 'OK') return scripted.status
+      data.set(newKey, { value: payload, ttl })
+      data.delete(previousKey)
+      return 'OK'
     },
   }
 }
-const failOn = new Set<string>()
+const scripted = { status: 'OK' as unknown }
 
 const failingRedis = () => {
   const fail = async () => {
     throw new Error('connection lost')
   }
-  return { set: fail, get: fail, del: fail, multi: () => { throw new Error('connection lost') } }
+  return { set: fail, get: fail, del: fail, unlink: fail, mget: fail, replaceSession: fail }
 }
 
 describe('session store', () => {
@@ -107,7 +103,7 @@ describe('session store', () => {
     await assert.rejects(store.revoke(id), SessionStoreUnavailableError)
   })
 
-  it('replace(): new session exists and the previous one is gone, in one transaction', async () => {
+  it('replace() [unit, fake redis]: new session exists, the previous one is gone, other devices keep theirs', async () => {
     const redis = fakeRedis()
     const store = createSessionStore({ redis: redis as never, ttlSeconds: 60 })
     const first = await store.create('u1')
@@ -119,29 +115,39 @@ describe('session store', () => {
     assert.equal((await store.get(other.sessionId))?.userId, 'u1', 'other devices keep their sessions')
   })
 
-  it('replace(): a failed transaction changes nothing and throws (no id is handed out)', async () => {
+  it('replace() [unit]: every script status that is not a success maps to a typed error and hands out no id', async () => {
     const redis = fakeRedis()
     const store = createSessionStore({ redis: redis as never, ttlSeconds: 60 })
     const first = await store.create('u1')
-    const before = [...redis.data.keys()]
+    const expectations: Array<[string, string]> = [
+      ['ERR_SET', 'set_failed'],
+      ['ERR_EXISTS', 'set_failed'],
+      ['ERR_PREVIOUS_TYPE', 'previous_invalid'],
+      ['ERR_GUARD', 'guard_failed_compensated'],
+      ['ERR_GUARD_COMPENSATED', 'guard_failed_compensated'],
+      ['ERR_DEL_COMPENSATED', 'revoke_failed_compensated'],
+      ['ERR_COMP', 'compensation_failed'],
+      ['something-unknown', 'rejected'],
+    ]
 
-    failOn.add('exec')
-    try {
-      await assert.rejects(store.replace('u1', first.sessionId), SessionStoreUnavailableError)
-    } finally {
-      failOn.delete('exec')
+    for (const [status, reason] of expectations) {
+      scripted.status = status
+      await assert.rejects(store.replace('u1', first.sessionId), (e: unknown) => e instanceof SessionStoreUnavailableError && e.reason === reason, status)
     }
 
-    assert.deepEqual([...redis.data.keys()], before)
-    assert.equal((await store.get(first.sessionId))?.userId, 'u1')
+    scripted.status = 'CONFLICT'
+    await assert.rejects(store.replace('u1', first.sessionId), SessionReplacementConflictError)
+    scripted.status = 'OK'
+    assert.equal((await store.get(first.sessionId))?.userId, 'u1', 'the previous session is untouched')
   })
 
-  it('replace(): without a previous session it just creates one; with Redis down it throws', async () => {
+  it('replace() [unit]: without a usable previous it just creates a session; with Redis down it throws (verification also fails -> unverified)', async () => {
     const store = createSessionStore({ redis: fakeRedis() as never, ttlSeconds: 60 })
     assert.equal(isWellFormedSessionId((await store.replace('u1', undefined)).sessionId), true)
     assert.equal(isWellFormedSessionId((await store.replace('u1', 'garbage')).sessionId), true)
 
-    await assert.rejects(createSessionStore({ redis: failingRedis() as never, ttlSeconds: 60 }).replace('u1', 'A'.repeat(43)), SessionStoreUnavailableError)
-    await assert.rejects(createSessionStore({ redis: failingRedis() as never, ttlSeconds: 60 }).replace('u1', undefined), SessionStoreUnavailableError)
+    const down = createSessionStore({ redis: failingRedis() as never, ttlSeconds: 60, verifyDelaysMs: [0] })
+    await assert.rejects(down.replace('u1', 'A'.repeat(43)), (e: unknown) => e instanceof SessionStoreUnavailableError && e.reason === 'unverified')
+    await assert.rejects(down.replace('u1', undefined), (e: unknown) => e instanceof SessionStoreUnavailableError && e.reason === 'unverified')
   })
 })

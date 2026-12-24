@@ -8,7 +8,7 @@ import { registerCors } from './plugins/cors'
 import { registerSecurity } from './plugins/security'
 import { authRoutes } from './routes/auth'
 import { endpointRoutes } from './routes/endpoints'
-import { createSessionStore } from './services/session'
+import { createSessionStore, withSessionScripts } from './services/session'
 
 type BuildAppOptions = {
   logger?: boolean
@@ -30,8 +30,15 @@ export const buildApp = async ({ logger = true }: BuildAppOptions = {}) => {
     connectTimeout: 2000,
     commandTimeout: 2000,
   })
-  const sessions = createSessionStore({ redis: sessionRedis, ttlSeconds: config.session.ttlSeconds })
-  const requireAuth = createRequireAuth({ sessions, prisma, session: config.session })
+  const sessions = createSessionStore({
+    redis: withSessionScripts(sessionRedis),
+    ttlSeconds: config.session.ttlSeconds,
+    onWarning: (event, details) => server.log.error({ event, ...details }, 'Session store warning'),
+  })
+  const authDeps = { sessions, prisma, session: config.session, contextSecret: config.auth.secret }
+  // Rotas privadas exigem X-Auth-Context (428/409). /api/auth/me é a exceção: é como o cliente descobre o contexto.
+  const requireAuth = createRequireAuth(authDeps)
+  const requireAuthNoContext = createRequireAuth({ ...authDeps, requireContext: false })
 
   server.decorateRequest('userId', '')
   server.addHook('onClose', async () => {
@@ -47,7 +54,7 @@ export const buildApp = async ({ logger = true }: BuildAppOptions = {}) => {
     timestamp: new Date().toISOString(),
   }))
 
-  await server.register(authRoutes, { prefix: '/api/auth', sessions, requireAuth, prisma })
+  await server.register(authRoutes, { prefix: '/api/auth', sessions, requireAuth: requireAuthNoContext, prisma })
   await server.register(endpointRoutes, { prefix: '/api/endpoints', requireAuth })
 
   return server

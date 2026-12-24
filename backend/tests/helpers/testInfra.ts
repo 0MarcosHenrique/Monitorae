@@ -134,3 +134,43 @@ export const startTestInfra = async (): Promise<TestInfra> => {
     throw error
   }
 }
+
+export type TestRedis = {
+  name: string
+  password: string
+  port: number
+  cleanup: () => void
+}
+
+/** Somente um Redis descartável (sem Postgres): usado por testes que exercitam a camada de sessões diretamente. */
+export const startTestRedis = async (): Promise<TestRedis> => {
+  const suffix = randomBytes(4).toString('hex')
+  const name = `monitorae-test-redis-${suffix}`
+  const password = randomBytes(16).toString('hex')
+  const cleanup = () => {
+    spawnSync('docker', ['stop', '-t', '2', name], { encoding: 'utf8' })
+  }
+
+  try {
+    docker('run', '-d', '--rm', '--name', name, '-e', `REDIS_PASSWORD=${password}`, '-p', '127.0.0.1::6379', 'redis:7', 'sh', '-c', 'exec redis-server --requirepass "$REDIS_PASSWORD"')
+
+    const port = hostPort(name, 6379)
+
+    await waitFor(async () => {
+      const client = new Redis({ host: '127.0.0.1', port, password, lazyConnect: true, maxRetriesPerRequest: 0, retryStrategy: () => null })
+
+      try {
+        await client.connect()
+
+        return (await client.ping()) === 'PONG'
+      } finally {
+        client.disconnect()
+      }
+    }, 'redis')
+
+    return { name, password, port, cleanup }
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+}

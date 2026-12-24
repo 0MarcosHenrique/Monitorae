@@ -1,4 +1,4 @@
-import { createHash, createHmac } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { FastifyReply, FastifyRequest } from 'fastify'
 import { SessionConfig } from '../config/env'
 import { isWellFormedSessionId } from '../services/session'
@@ -51,4 +51,24 @@ export const csrfUserInfo = (request: FastifyRequest, session: SessionConfig) =>
  */
 export const deriveContextId = (secret: string, sessionId: string) => {
   return createHmac('sha256', deriveKey(secret, 'auth-context')).update(sessionId).digest('base64url')
+}
+
+export type AuthContextCheck = 'ok' | 'missing' | 'mismatch'
+
+/**
+ * Compara o `X-Auth-Context` recebido com o contexto derivado da sessão do cookie (tempo constante).
+ * missing = cabeçalho ausente/vazio; mismatch = presente e diferente do contexto da sessão atual.
+ * Não autentica nem autoriza: é só uma precondição, além de cookie, CSRF e posse dos dados.
+ */
+export const checkAuthContext = (request: FastifyRequest, secret: string, sessionId: string): AuthContextCheck => {
+  const declared = request.headers['x-auth-context']
+
+  if (typeof declared !== 'string' || declared === '') {
+    return 'missing'
+  }
+
+  const expected = Buffer.from(deriveContextId(secret, sessionId))
+  const received = Buffer.from(declared)
+
+  return expected.length === received.length && timingSafeEqual(expected, received) ? 'ok' : 'mismatch'
 }

@@ -1,7 +1,7 @@
 import { PrismaClient } from '@prisma/client'
 import { FastifyReply, FastifyRequest } from 'fastify'
 import { SessionConfig } from '../config/env'
-import { clearSessionCookie, readSessionCookie } from '../lib/sessionCookie'
+import { checkAuthContext, clearSessionCookie, readSessionCookie } from '../lib/sessionCookie'
 import { sendError } from '../lib/response'
 import { SessionStore, SessionStoreUnavailableError } from '../services/session'
 
@@ -15,13 +15,22 @@ type RequireAuthDeps = {
   sessions: SessionStore
   prisma: Pick<PrismaClient, 'user'>
   session: SessionConfig
+  /** AUTH_TOKEN_SECRET: usado só para derivar/comparar o contexto de autenticação. */
+  contextSecret: string
+  /**
+   * true (padrão): rotas privadas exigem `X-Auth-Context` (ausente = 428, divergente = 409), avaliado
+   * DEPOIS de sessão válida (sessão ausente/inválida = 401). false: apenas /api/auth/me, que é como o cliente
+   * descobre o contexto.
+   */
+  requireContext?: boolean
 }
 
 /**
  * Ponto único de validação de sessão: cookie -> sessão no Redis (não expirada)
- * -> usuário ainda existe -> request.userId. Falha fechada: Redis fora = 503, nunca acesso.
+ * -> usuário ainda existe -> contexto (428/409) -> request.userId. Falha fechada: Redis fora = 503, nunca acesso.
+ * O contexto nunca substitui cookie, CSRF nem posse dos dados.
  */
-export const createRequireAuth = ({ sessions, prisma, session }: RequireAuthDeps) => {
+export const createRequireAuth = ({ sessions, prisma, session, contextSecret, requireContext = true }: RequireAuthDeps) => {
   return async (request: FastifyRequest, reply: FastifyReply) => {
     const sessionId = readSessionCookie(request, session)
 
@@ -43,6 +52,18 @@ export const createRequireAuth = ({ sessions, prisma, session }: RequireAuthDeps
         await sessions.revoke(sessionId)
         clearSessionCookie(reply, session)
         return sendError(reply, 'Unauthorized', 401)
+      }
+
+      if (requireContext) {
+        const context = checkAuthContext(request, contextSecret, sessionId)
+
+        if (context === 'missing') {
+          return sendError(reply, 'Session context required', 428)
+        }
+
+        if (context === 'mismatch') {
+          return sendError(reply, 'Session context changed', 409)
+        }
       }
 
       request.userId = user.id
