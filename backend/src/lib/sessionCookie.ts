@@ -43,3 +43,12 @@ export const csrfUserInfo = (request: FastifyRequest, session: SessionConfig) =>
 
   return sessionId ? createHash('sha256').update(sessionId).digest('hex') : 'anonymous'
 }
+
+/**
+ * Identificador de CONTEXTO de sessão exposto ao JavaScript: HMAC (chave do servidor) do id da sessão.
+ * Não revela o id, não autentica ninguém (o cookie continua sendo necessário) e muda a cada nova sessão.
+ * O cliente o devolve em `X-Auth-Context` para que o servidor recuse requisições iniciadas sob outra sessão.
+ */
+export const deriveContextId = (secret: string, sessionId: string) => {
+  return createHmac('sha256', deriveKey(secret, 'auth-context')).update(sessionId).digest('base64url')
+}

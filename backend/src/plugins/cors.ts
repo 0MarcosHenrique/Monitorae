@@ -9,7 +9,7 @@ import { FastifyInstance } from 'fastify'
 export const buildCorsOptions = (origins: string[]): FastifyCorsOptions => ({
   origin: origins,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'],
-  allowedHeaders: ['Content-Type', 'X-CSRF-Token'],
+  allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Auth-Context'],
   credentials: true,
   maxAge: 600,
 })

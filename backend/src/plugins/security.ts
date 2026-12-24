@@ -4,7 +4,8 @@ import { FastifyInstance } from 'fastify'
 import { AppConfig } from '../config/env'
 import { describeError } from '../lib/safeLog'
 import { sendError } from '../lib/response'
-import { buildCookieOptions, csrfUserInfo, deriveKey } from '../lib/sessionCookie'
+import { timingSafeEqual } from 'node:crypto'
+import { buildCookieOptions, csrfUserInfo, deriveContextId, deriveKey, readSessionCookie } from '../lib/sessionCookie'
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
@@ -46,6 +47,22 @@ export const registerSecurity = async (server: FastifyInstance, config: Pick<App
     if (needsOriginCheck && origin !== undefined && !allowedOrigins.has(origin)) {
       sendError(reply, 'Forbidden', 403)
       return
+    }
+
+    // Precondição de contexto (opcional, mas validada quando enviada): a requisição foi iniciada sob uma sessão
+    // diferente da atual (troca de conta, logout ou login em outra aba). Roda antes de qualquer handler e do retry.
+    // NÃO substitui autenticação nem autorização: o cookie e a posse dos dados continuam sendo verificados.
+    const declaredContext = request.headers['x-auth-context']
+
+    if (declaredContext !== undefined) {
+      const sessionId = readSessionCookie(request, config.session)
+      const expected = sessionId ? Buffer.from(deriveContextId(config.auth.secret, sessionId)) : null
+      const received = Buffer.from(typeof declaredContext === 'string' ? declaredContext : '')
+
+      if (!expected || expected.length !== received.length || !timingSafeEqual(expected, received)) {
+        sendError(reply, 'Session context changed', 409)
+        return
+      }
     }
 
     if (!UNSAFE_METHODS.has(request.method)) {

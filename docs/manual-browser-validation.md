@@ -32,13 +32,18 @@ Playwright is intentionally not used. Run these checks in a real browser (Chrome
 
 Record results (browser/version, date) in the PR description.
 
-## Multi-tab checks (added in 01B.1; current behaviour, see the 01B.1 report for the open proposal)
-13. **Logout in tab 1, tab 2 still open:** tab 2 keeps showing the old data until you click something; the next action must end in
-    "signed out" (401), never in success. Record how long the stale view stays.
-14. **Account switch in tab 1 (A -> B), tab 2 still shows A:** do NOT create or edit anything in tab 2 if you want to keep data tidy;
-    observe that after a reload-less action in tab 2 the header still says "Signed in as A" while data and new records belong to B
-    (known finding F-4). Reload tab 2: it must show B everywhere.
-15. **In-flight response:** start "Run check" in tab 1 and log out in the same tab right away: the dashboard must stay empty
-    (no late repaint of the previous account).
-16. **Logout failure:** with `docker compose stop redis`, click Logout: the UI must say it could not log out and keep the session
-    shown (the server did not revoke). After `docker compose start redis` Logout works.
+## Multi-tab checks (01B.2: BroadcastChannel + context precondition) - REAL browser, two tabs of the same profile
+13. **Logout in tab 1:** within ~1 s tab 2 clears its monitors and shows "signed out" ("You were signed out in another tab.").
+    Re-check with tab 2 in the background: switching back to it must also revalidate.
+14. **Account switch (A -> B in tab 1):** tab 2 clears A's data at once and then shows B ("Signed in as B (changed in another tab)").
+    Never a state where the header says A and the list belongs to B.
+15. **Stale tab acting:** in DevTools of tab 2, block `BroadcastChannel` (or set `window.BroadcastChannel = undefined` before load) and
+    repeat 14. Click "Run check"/"Create" in tab 2: the request must answer **409** (Network tab), nothing is created, and the panel
+    says "Your session changed in another tab. Nothing was sent...". After the message, tab 2 shows B.
+16. **In-flight response:** start "Run check" in tab 1 and log out right away: the dashboard stays empty (no late repaint).
+17. **Redis down (`docker compose stop redis`):** Logout -> message "Could not log out" and still signed in; Login -> "Service unavailable"
+    and the previous session remains; `docker compose start redis` recovers. Register while Redis is down -> "Your account may have been
+    created: try signing in" and a later login works (no duplicate account).
+18. **Network tab:** authenticated requests carry `X-Auth-Context`; login/register/me/csrf do not. The value is not the cookie.
+19. **Channel payload:** in tab 1 console run `new BroadcastChannel('monitorae-auth').onmessage = e => console.log(e.data)` in tab 2,
+    log in/out in tab 1: only `{type, version, sender}` appears.

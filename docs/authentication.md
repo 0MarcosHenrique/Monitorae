@@ -9,8 +9,19 @@
 - **Fail closed:** if Redis is unreachable the API answers `503`; it never authorises from stale state.
 - **Central validation** (`middleware/requireAuth.ts`): cookie -> session -> user still exists (else the session is revoked)
   -> `request.userId`. The client can never choose the user id.
-- Login/register always create a **new** id (no session fixation) and revoke the previous one of that browser.
-  Multiple concurrent sessions per user are allowed. `POST /logout` revokes server-side and clears the cookie.
+- Login/register always create a **new** id (no session fixation) and replace the previous one of that browser
+  **atomically**: one Redis `MULTI/EXEC` does `SET new` + `DEL previous`. If it fails (Redis down, command refused) the API
+  answers **503**, sends **no cookie** and changes nothing: the browser keeps its previous session, no orphan is left, and the
+  failure is logged without secrets (`operation`, error type only). Only this browser's previous session is removed; other
+  devices keep theirs. Multiple concurrent sessions per user are allowed.
+  Ambiguous case (connection lost after `EXEC` but before the reply): the new session may exist while the browser never
+  received its id. Nobody knows that id, so it is unreachable and expires with the TTL; the previous session may already be gone
+  (the user just logs in again). There is no compensation step that could itself fail.
+- `POST /logout` revokes server-side and clears the cookie **only after** Redis confirmed the revocation; on failure it answers
+  503, keeps the cookie and never reports a success that did not happen.
+- **Register is not transactional with Redis.** The user row is written to PostgreSQL first; if the session step then fails the
+  API answers 503 *without rolling the account back*. Recovery: `POST /login` with the same credentials (registering again
+  answers 409 and never creates a duplicate; `email` is unique). The UI tells the user the account may exist.
 
 ## Cookies
 | | development | production |
@@ -41,6 +52,20 @@ policy (SameSite=None; Secure, or a same-origin proxy) must be revisited before 
 Every endpoint query filters by `userId` and `isActive`; PUT/DELETE enforce ownership **inside the write**
 (`updateMany({ where: { id, userId, isActive: true } })`), with no check-then-write window. Other users' resources answer `404`.
 `userId`/`isActive` supplied by the client are ignored (zod strips unknown fields).
+
+## Identity consistency (tabs, retries)
+- `GET /me`, login and register return `contextId` = HMAC(server key, session id). It does not reveal the id, cannot
+  authenticate anyone and changes with every new session.
+- The client sends it as `X-Auth-Context` on every authenticated request (including logout). Before any handler (and before the
+  CSRF check) the server compares it with the context of the *current cookie*; a mismatch (other account in another tab, logout
+  elsewhere, cookie gone) answers **409 `Session context changed`** and nothing runs. It is an extra precondition, never a
+  replacement for the cookie, CSRF or ownership checks, and it is optional so non-browser clients keep working.
+- CSRF retry: only on `403 Invalid or missing CSRF token` (raised before the handler), once, resending the **original**
+  context. If the epoch or the context changed meanwhile the operation is cancelled (`StaleSessionError`) and the user must act again.
+- Tabs: `BroadcastChannel('monitorae-auth')` carries only `{type, version, sender}` (no cookies, ids, context, tokens, passwords or
+  data). A receiving tab bumps its epoch, drops its CSRF token, clears private data, and revalidates `/me`; it never rebroadcasts
+  (no loops). `visibilitychange` also revalidates `/me`. Without BroadcastChannel the 409 and the visibility check still keep
+  tabs safe, just a little later.
 
 ## Frontend
 `frontend/src/lib/api.ts`: `credentials: 'include'`, `cache: 'no-store'`, CSRF token in memory only, one retry on a stale

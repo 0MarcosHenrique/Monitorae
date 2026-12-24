@@ -131,7 +131,7 @@ describe('sessions', { skip }, () => {
     assert.match(sessionCookie, new RegExp(`Max-Age=${TTL}`))
     assert.doesNotMatch(sessionCookie, /Domain=/i)
     assert.equal(response.headers['cache-control'], 'no-store')
-    assert.deepEqual(Object.keys(response.json().data), ['user'])
+    assert.deepEqual(Object.keys(response.json().data), ['user', 'contextId'])
     assert.ok(!/passwordHash|token|session/i.test(JSON.stringify(response.json())))
     assert.ok(setCookie.length > 0)
   })

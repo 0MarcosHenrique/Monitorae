@@ -7,6 +7,7 @@ import {
   buildCookieOptions,
   clearSessionCookie,
   csrfUserInfo,
+  deriveContextId,
   readSessionCookie,
   setSessionCookie,
 } from '../lib/sessionCookie'
@@ -33,25 +34,26 @@ const createSlug = (email: string) => {
 }
 
 export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAuth, prisma }: AuthRoutesOptions) => {
-  const handleFailure = (reply: FastifyReply, err: unknown) => {
+  // Falhas de sessão (Redis) viram 503 e são registradas sem dados sensíveis (só operação e tipo de erro).
+  const handleFailure = (reply: FastifyReply, err: unknown, operation: string, context: Record<string, unknown> = {}) => {
     if (err instanceof SessionStoreUnavailableError) {
+      fastify.log.warn({ operation, ...context, ...describeError(err) }, 'Session operation failed')
       return sendError(reply, 'Service unavailable', 503)
     }
 
-    fastify.log.error(describeError(err), 'Request failed')
+    fastify.log.error({ operation, ...describeError(err) }, 'Request failed')
     return sendError(reply, 'Internal Server Error', 500)
   }
 
-  // Abre uma sessão nova (id novo a cada login/registro) e descarta a anterior deste navegador.
+  // Substitui, de forma atômica, a sessão anterior DESTE navegador pela nova. Só emite o cookie depois que o Redis
+  // confirmou a transação; se falhar, lança (503) sem cookie e sem alterar nenhuma sessão.
   const startSession = async (request: Parameters<typeof readSessionCookie>[0], reply: FastifyReply, userId: string) => {
     const previous = readSessionCookie(request, config.session)
-    const { sessionId } = await sessions.create(userId)
-
-    if (previous) {
-      await sessions.revoke(previous).catch(() => undefined)
-    }
+    const { sessionId } = await sessions.replace(userId, previous)
 
     setSessionCookie(reply, config.session, sessionId)
+
+    return deriveContextId(config.auth.secret, sessionId)
   }
 
   // Emite o token CSRF (vinculado ao contexto de sessão atual). O segredo fica em cookie HttpOnly.
@@ -66,6 +68,8 @@ export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAu
   })
 
   fastify.post('/register', async (request, reply) => {
+    let userPersisted = false
+
     try {
       const result = registerSchema.safeParse(request.body)
 
@@ -90,12 +94,15 @@ export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAu
         },
         select: publicUserSelect,
       })
+      userPersisted = true
 
-      await startSession(request, reply, user.id)
+      // O usuário já está gravado no PostgreSQL. Se a sessão falhar (503), o cadastro NÃO é revertido:
+      // o cliente recupera o acesso com POST /login (cadastrar de novo devolve 409, sem duplicar o registro).
+      const contextId = await startSession(request, reply, user.id)
 
-      return sendSuccess(reply, { user }, 201)
+      return sendSuccess(reply, { user, contextId }, 201)
     } catch (err) {
-      return handleFailure(reply, err)
+      return handleFailure(reply, err, 'register', { userPersisted: userPersisted })
     }
   })
 
@@ -115,13 +122,14 @@ export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAu
         return sendError(reply, 'Invalid email or password', 401)
       }
 
-      await startSession(request, reply, user.id)
+      const contextId = await startSession(request, reply, user.id)
 
       return sendSuccess(reply, {
         user: { id: user.id, email: user.email, name: user.name, slug: user.slug },
+        contextId,
       })
     } catch (err) {
-      return handleFailure(reply, err)
+      return handleFailure(reply, err, 'login')
     }
   })
 
@@ -138,7 +146,7 @@ export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAu
 
       return sendSuccess(reply, { loggedOut: true })
     } catch (err) {
-      return handleFailure(reply, err)
+      return handleFailure(reply, err, 'logout')
     }
   })
 
@@ -153,9 +161,11 @@ export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAu
         return sendError(reply, 'Unauthorized', 401)
       }
 
-      return sendSuccess(reply, { user })
+      const sessionId = readSessionCookie(request, config.session)
+
+      return sendSuccess(reply, { user, contextId: sessionId ? deriveContextId(config.auth.secret, sessionId) : null })
     } catch (err) {
-      return handleFailure(reply, err)
+      return handleFailure(reply, err, 'me')
     }
   })
 }

@@ -30,7 +30,7 @@ export class SessionStoreUnavailableError extends Error {
 }
 
 type SessionStoreOptions = {
-  redis: Pick<Redis, 'set' | 'get' | 'del'>
+  redis: Pick<Redis, 'set' | 'get' | 'del' | 'multi'>
   ttlSeconds: number
   /** Relógio injetável (ms), apenas para testes. */
   now?: () => number
@@ -52,6 +52,43 @@ export const createSessionStore = ({ redis, ttlSeconds, now = Date.now }: Sessio
 
     try {
       await redis.set(keyFor(sessionId), JSON.stringify(data), 'EX', ttlSeconds)
+    } catch {
+      throw new SessionStoreUnavailableError()
+    }
+
+    return { sessionId, expiresAt: data.expiresAt }
+  }
+
+  /**
+   * Abre uma sessão nova e descarta, NA MESMA transação Redis (MULTI/EXEC), a sessão anterior deste navegador.
+   *
+   * - Atômico: ou a nova existe e a anterior some, ou nada muda (inclusive se um comando for recusado).
+   * - Só a sessão anterior DESTE navegador é removida; sessões de outros dispositivos ficam intactas.
+   * - Qualquer falha lança SessionStoreUnavailableError: o chamador NÃO deve emitir cookie.
+   * - Caso ambíguo (a conexão cai depois do EXEC, antes da resposta): a sessão nova pode existir sem que
+   *   o navegador receba o id. Ela é inalcançável (ninguém conhece o id) e expira no TTL; a anterior pode
+   *   já ter sido removida (o usuário faz login de novo). Nunca sobra uma sessão válida desconhecida do usuário.
+   */
+  const replace = async (userId: string, previousSessionId: unknown) => {
+    const sessionId = randomBytes(32).toString('base64url')
+    const createdAt = now()
+    const data: SessionData = { userId, createdAt, expiresAt: createdAt + ttlSeconds * 1000 }
+    const payload = JSON.stringify(data)
+
+    try {
+      if (isWellFormedSessionId(previousSessionId)) {
+        const results = await redis
+          .multi()
+          .set(keyFor(sessionId), payload, 'EX', ttlSeconds)
+          .del(keyFor(previousSessionId))
+          .exec()
+
+        if (!results || results.length !== 2 || results.some(([error]) => error)) {
+          throw new Error('transaction failed')
+        }
+      } else {
+        await redis.set(keyFor(sessionId), payload, 'EX', ttlSeconds)
+      }
     } catch {
       throw new SessionStoreUnavailableError()
     }
@@ -108,7 +145,7 @@ export const createSessionStore = ({ redis, ttlSeconds, now = Date.now }: Sessio
     }
   }
 
-  return { create, get, revoke }
+  return { create, replace, get, revoke }
 }
 
 export type SessionStore = ReturnType<typeof createSessionStore>
