@@ -1,0 +1,54 @@
+import Fastify from 'fastify'
+import { config } from './config'
+import { createRedisClient } from './lib/redis'
+import { prisma } from './lib/prisma'
+import { loggerRedactOptions } from './lib/safeLog'
+import { createRequireAuth } from './middleware/requireAuth'
+import { registerCors } from './plugins/cors'
+import { registerSecurity } from './plugins/security'
+import { authRoutes } from './routes/auth'
+import { endpointRoutes } from './routes/endpoints'
+import { createSessionStore } from './services/session'
+
+type BuildAppOptions = {
+  logger?: boolean
+}
+
+/**
+ * Monta a aplicação HTTP sem iniciar workers, scheduler nem porta.
+ * Usada por server.ts e pelos testes de integração.
+ */
+export const buildApp = async ({ logger = true }: BuildAppOptions = {}) => {
+  const server = Fastify({
+    logger: logger ? { redact: loggerRedactOptions } : false,
+  })
+
+  // Cliente Redis dedicado às sessões: sem fila offline e com timeouts curtos (falha fechada).
+  const sessionRedis = createRedisClient('sessions', {
+    enableOfflineQueue: false,
+    maxRetriesPerRequest: 1,
+    connectTimeout: 2000,
+    commandTimeout: 2000,
+  })
+  const sessions = createSessionStore({ redis: sessionRedis, ttlSeconds: config.session.ttlSeconds })
+  const requireAuth = createRequireAuth({ sessions, prisma, session: config.session })
+
+  server.decorateRequest('userId', '')
+  server.addHook('onClose', async () => {
+    sessionRedis.disconnect()
+  })
+
+  await registerCors(server, config.corsOrigins)
+  await registerSecurity(server, config)
+
+  server.get('/health', async () => ({
+    status: 'ok',
+    service: 'monitorae-backend',
+    timestamp: new Date().toISOString(),
+  }))
+
+  await server.register(authRoutes, { prefix: '/api/auth', sessions, requireAuth, prisma })
+  await server.register(endpointRoutes, { prefix: '/api/endpoints', requireAuth })
+
+  return server
+}

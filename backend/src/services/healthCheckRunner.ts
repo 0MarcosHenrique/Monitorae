@@ -5,6 +5,9 @@ import { createAndDispatchAlerts } from './alertNotifier'
 
 const publisher = createRedisClient('publisher')
 
+/** Encerra a conexão de pub/sub (usado no desligamento e nos testes de integração). */
+export const closeStatusPublisher = () => publisher.disconnect()
+
 type HealthCheckEndpoint = {
   id: string
   url: string

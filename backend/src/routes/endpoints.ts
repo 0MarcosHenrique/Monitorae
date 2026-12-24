@@ -1,7 +1,7 @@
 import { FastifyInstance, FastifyReply } from 'fastify'
 import { prisma } from '../lib/prisma'
 import { describeError } from '../lib/safeLog'
-import { requireAuth } from '../middleware/requireAuth'
+import { RequireAuth } from '../middleware/requireAuth'
 import { processEndpointHealthCheck } from '../services/healthCheckRunner'
 import { addEndpointJob, removeEndpointJob } from '../workers/scheduler'
 import {
@@ -26,9 +26,8 @@ const sendError = (reply: FastifyReply, error: unknown, statusCode: number) => {
   })
 }
 
-export const endpointRoutes = async (fastify: FastifyInstance) => {
-  // Toda rota de endpoints exige usuário autenticado; request.userId vem do token.
-  fastify.decorateRequest('userId', '')
+export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth }: { requireAuth: RequireAuth }) => {
+  // Toda rota de endpoints exige sessão válida; request.userId vem da sessão, nunca do cliente.
   fastify.addHook('preHandler', requireAuth)
 
   fastify.get('/', async (request, reply) => {
@@ -168,18 +167,23 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       const { id } = paramsResult.data
 
-      const existing = await prisma.endpoint.findFirst({
+      // A posse é verificada na própria operação de escrita (atômico, sem janela entre checar e gravar).
+      const updated = await prisma.endpoint.updateMany({
         where: { id, userId: request.userId, isActive: true },
+        data: bodyResult.data,
       })
 
-      if (!existing) {
+      if (updated.count === 0) {
         return sendError(reply, 'Endpoint not found', 404)
       }
 
-      const updatedEndpoint = await prisma.endpoint.update({
-        where: { id },
-        data: bodyResult.data,
+      const updatedEndpoint = await prisma.endpoint.findFirst({
+        where: { id, userId: request.userId, isActive: true },
       })
+
+      if (!updatedEndpoint) {
+        return sendError(reply, 'Endpoint not found', 404)
+      }
 
       await addEndpointJob(updatedEndpoint)
 
@@ -200,18 +204,14 @@ export const endpointRoutes = async (fastify: FastifyInstance) => {
 
       const { id } = result.data
 
-      const existing = await prisma.endpoint.findFirst({
+      const deleted = await prisma.endpoint.updateMany({
         where: { id, userId: request.userId, isActive: true },
-      })
-
-      if (!existing) {
-        return sendError(reply, 'Endpoint not found', 404)
-      }
-
-      await prisma.endpoint.update({
-        where: { id },
         data: { isActive: false },
       })
+
+      if (deleted.count === 0) {
+        return sendError(reply, 'Endpoint not found', 404)
+      }
 
       await removeEndpointJob(id)
 

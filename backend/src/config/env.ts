@@ -32,12 +32,22 @@ export type RedisConnectionOptions = {
   maxRetriesPerRequest: null
 }
 
+export type SessionConfig = {
+  /** Expiração absoluta da sessão (sem renovação). */
+  ttlSeconds: number
+  cookieName: string
+  csrfCookieName: string
+  /** `Secure` nos cookies: obrigatório em produção, desligado em desenvolvimento (HTTP local). */
+  secureCookies: boolean
+}
+
 export type AppConfig = {
   nodeEnv: string
   isProduction: boolean
   port: number
   corsOrigins: string[]
   auth: AuthConfig
+  session: SessionConfig
   redis: RedisConnectionOptions
 }
 
@@ -211,6 +221,11 @@ export const parseCorsOrigins = (env: Env, isProduction: boolean, issues: string
       return
     }
 
+    if (isProduction && parsed.protocol !== 'https:') {
+      issues.push(`${label} must use https in production (session cookies are Secure).`)
+      return
+    }
+
     origins.add(parsed.origin)
   })
 
@@ -299,7 +314,15 @@ export const loadConfig = (env: Env): AppConfig => {
     throw new ConfigError(issues)
   }
 
-  return { nodeEnv, isProduction, port, corsOrigins, auth, redis }
+  // Em produção os cookies usam o prefixo __Host- (exige Secure, Path=/ e nenhum Domain).
+  const session: SessionConfig = {
+    ttlSeconds: auth.ttlSeconds,
+    cookieName: isProduction ? '__Host-monitorae_session' : 'monitorae_session',
+    csrfCookieName: isProduction ? '__Host-monitorae_csrf' : 'monitorae_csrf',
+    secureCookies: isProduction,
+  }
+
+  return { nodeEnv, isProduction, port, corsOrigins, auth, session, redis }
 }
 
 /** Valida apenas a parte de autenticação (usada pelo serviço de tokens). */

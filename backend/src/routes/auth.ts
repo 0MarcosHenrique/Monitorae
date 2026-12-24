@@ -1,34 +1,27 @@
-import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { prisma } from '../lib/prisma'
+import { PrismaClient } from '@prisma/client'
+import { FastifyInstance, FastifyReply } from 'fastify'
+import { config } from '../config'
 import { describeError } from '../lib/safeLog'
-import { createAuthToken, hashPassword, verifyAuthToken, verifyPassword } from '../services/auth'
+import { sendError, sendSuccess } from '../lib/response'
+import {
+  buildCookieOptions,
+  clearSessionCookie,
+  csrfUserInfo,
+  readSessionCookie,
+  setSessionCookie,
+} from '../lib/sessionCookie'
+import { RequireAuth } from '../middleware/requireAuth'
+import { hashPassword, verifyPassword } from '../services/auth'
+import { SessionStore, SessionStoreUnavailableError } from '../services/session'
 import { loginSchema, registerSchema } from '../validators/auth'
 
-const sendSuccess = (reply: FastifyReply, data: unknown, statusCode = 200) => {
-  return reply.status(statusCode).send({
-    success: true,
-    data,
-    error: null,
-  })
+type AuthRoutesOptions = {
+  sessions: SessionStore
+  requireAuth: RequireAuth
+  prisma: PrismaClient
 }
 
-const sendError = (reply: FastifyReply, error: unknown, statusCode: number) => {
-  return reply.status(statusCode).send({
-    success: false,
-    data: null,
-    error,
-  })
-}
-
-const getBearerToken = (request: FastifyRequest) => {
-  const authorization = request.headers.authorization
-
-  if (!authorization?.startsWith('Bearer ')) {
-    return null
-  }
-
-  return authorization.slice('Bearer '.length)
-}
+const publicUserSelect = { id: true, email: true, name: true, slug: true } as const
 
 const createSlug = (email: string) => {
   const base = email.split('@')[0]
@@ -39,7 +32,39 @@ const createSlug = (email: string) => {
   return `${base || 'user'}-${Date.now()}`
 }
 
-export const authRoutes = async (fastify: FastifyInstance) => {
+export const authRoutes = async (fastify: FastifyInstance, { sessions, requireAuth, prisma }: AuthRoutesOptions) => {
+  const handleFailure = (reply: FastifyReply, err: unknown) => {
+    if (err instanceof SessionStoreUnavailableError) {
+      return sendError(reply, 'Service unavailable', 503)
+    }
+
+    fastify.log.error(describeError(err), 'Request failed')
+    return sendError(reply, 'Internal Server Error', 500)
+  }
+
+  // Abre uma sessão nova (id novo a cada login/registro) e descarta a anterior deste navegador.
+  const startSession = async (request: Parameters<typeof readSessionCookie>[0], reply: FastifyReply, userId: string) => {
+    const previous = readSessionCookie(request, config.session)
+    const { sessionId } = await sessions.create(userId)
+
+    if (previous) {
+      await sessions.revoke(previous).catch(() => undefined)
+    }
+
+    setSessionCookie(reply, config.session, sessionId)
+  }
+
+  // Emite o token CSRF (vinculado ao contexto de sessão atual). O segredo fica em cookie HttpOnly.
+  fastify.get('/csrf', async (request, reply) => {
+    const token = reply.generateCsrf({
+      ...buildCookieOptions(config.session),
+      signed: true,
+      userInfo: csrfUserInfo(request, config.session),
+    })
+
+    return sendSuccess(reply, { csrfToken: token })
+  })
+
   fastify.post('/register', async (request, reply) => {
     try {
       const result = registerSchema.safeParse(request.body)
@@ -49,9 +74,7 @@ export const authRoutes = async (fastify: FastifyInstance) => {
       }
 
       const existingUser = await prisma.user.findUnique({
-        where: {
-          email: result.data.email,
-        },
+        where: { email: result.data.email },
       })
 
       if (existingUser) {
@@ -65,21 +88,14 @@ export const authRoutes = async (fastify: FastifyInstance) => {
           slug: createSlug(result.data.email),
           passwordHash: hashPassword(result.data.password),
         },
-        select: {
-          id: true,
-          email: true,
-          name: true,
-          slug: true,
-        },
+        select: publicUserSelect,
       })
 
-      return sendSuccess(reply, {
-        user,
-        token: createAuthToken(user.id),
-      }, 201)
+      await startSession(request, reply, user.id)
+
+      return sendSuccess(reply, { user }, 201)
     } catch (err) {
-      fastify.log.error(describeError(err), 'Request failed')
-      return sendError(reply, 'Internal Server Error', 500)
+      return handleFailure(reply, err)
     }
   })
 
@@ -92,57 +108,54 @@ export const authRoutes = async (fastify: FastifyInstance) => {
       }
 
       const user = await prisma.user.findUnique({
-        where: {
-          email: result.data.email,
-        },
+        where: { email: result.data.email },
       })
 
       if (!user?.passwordHash || !verifyPassword(result.data.password, user.passwordHash)) {
         return sendError(reply, 'Invalid email or password', 401)
       }
 
+      await startSession(request, reply, user.id)
+
       return sendSuccess(reply, {
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          slug: user.slug,
-        },
-        token: createAuthToken(user.id),
+        user: { id: user.id, email: user.email, name: user.name, slug: user.slug },
       })
     } catch (err) {
-      fastify.log.error(describeError(err), 'Request failed')
-      return sendError(reply, 'Internal Server Error', 500)
+      return handleFailure(reply, err)
     }
   })
 
-  fastify.get('/me', async (request, reply) => {
+  // Idempotente: sem sessão válida também responde sucesso e limpa o cookie.
+  fastify.post('/logout', async (request, reply) => {
     try {
-      const token = getBearerToken(request)
-      const payload = token ? verifyAuthToken(token) : null
+      const sessionId = readSessionCookie(request, config.session)
 
-      if (!payload) {
-        return sendError(reply, 'Unauthorized', 401)
+      if (sessionId) {
+        await sessions.revoke(sessionId)
       }
 
+      clearSessionCookie(reply, config.session)
+
+      return sendSuccess(reply, { loggedOut: true })
+    } catch (err) {
+      return handleFailure(reply, err)
+    }
+  })
+
+  fastify.get('/me', { preHandler: requireAuth }, async (request, reply) => {
+    try {
       const user = await prisma.user.findUnique({
-        where: { id: payload.userId },
-        select: {
-          id: true,
-          email: true,
-          name: true,
-          slug: true,
-        },
+        where: { id: request.userId },
+        select: publicUserSelect,
       })
 
       if (!user) {
         return sendError(reply, 'Unauthorized', 401)
       }
 
-      return sendSuccess(reply, user)
+      return sendSuccess(reply, { user })
     } catch (err) {
-      fastify.log.error(describeError(err), 'Request failed')
-      return sendError(reply, 'Internal Server Error', 500)
+      return handleFailure(reply, err)
     }
   })
 }
