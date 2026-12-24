@@ -4,6 +4,10 @@ Playwright is intentionally not used. Run these checks in a real browser (Chrome
 
 ## Setup
 1. `docker compose up -d --build backend frontend` (keeps volumes; no `down -v`). Open http://localhost:3000.
+   **Known local-env caveat:** the backend container keeps an anonymous `node_modules` volume from its first creation, so after
+   a dependency change the rebuild alone leaves the new packages missing and the backend crash-loops with `MODULE_NOT_FOUND`.
+   Fix without touching data: `docker exec monitorae-backend npm install --no-save`, then `docker restart monitorae-backend`.
+   (Alternative: `docker compose up -d --build --renew-anon-volumes backend`, which recreates only that anonymous volume.)
 2. Open DevTools -> Application -> Storage and Network. Use two profiles (or one normal + one private window) for A/B.
 
 ## Checks (mark pass/fail)
@@ -27,3 +31,14 @@ Playwright is intentionally not used. Run these checks in a real browser (Chrome
 12. **Legacy cleanup:** put `localStorage.setItem('monitorae.authToken','x')`, reload -> the key is gone.
 
 Record results (browser/version, date) in the PR description.
+
+## Multi-tab checks (added in 01B.1; current behaviour, see the 01B.1 report for the open proposal)
+13. **Logout in tab 1, tab 2 still open:** tab 2 keeps showing the old data until you click something; the next action must end in
+    "signed out" (401), never in success. Record how long the stale view stays.
+14. **Account switch in tab 1 (A -> B), tab 2 still shows A:** do NOT create or edit anything in tab 2 if you want to keep data tidy;
+    observe that after a reload-less action in tab 2 the header still says "Signed in as A" while data and new records belong to B
+    (known finding F-4). Reload tab 2: it must show B everywhere.
+15. **In-flight response:** start "Run check" in tab 1 and log out in the same tab right away: the dashboard must stay empty
+    (no late repaint of the previous account).
+16. **Logout failure:** with `docker compose stop redis`, click Logout: the UI must say it could not log out and keep the session
+    shown (the server did not revoke). After `docker compose start redis` Logout works.
