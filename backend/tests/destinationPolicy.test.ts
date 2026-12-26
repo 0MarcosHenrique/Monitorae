@@ -338,6 +338,18 @@ const ipVectors: IpVector[] = [
   ['2001::1', false, 'ietf-protocol'], ['2001:1ff::1', false, 'ietf-protocol'], ['2001:db8::', false, 'documentation'], ['2001:db8:ffff::1', false, 'documentation'],
   ['2002::1', false, '6to4'], ['3fff::1', false, 'documentation'], ['3fff:fff::1', false, 'documentation'], ['1000::1', false, 'not-global-unicast'], ['4000::1', false, 'not-global-unicast'],
   ['e000::1', false, 'not-global-unicast'],
+  // 01C.2: revisão contra os registros IANA de uso especial (transição, anycast de infraestrutura, identificadores não roteáveis)
+  ['2620:4f:8000::1', false, 'as112'], ['2620:4f:8001::1', true, 'global'], ['2620:4e:ffff::1', true, 'global'],
+  ['2001:3::1', false, 'ietf-protocol'], ['2001:4:112::1', false, 'ietf-protocol'], ['2001:2::1', false, 'ietf-protocol'],
+  ['2001:10::1', false, 'ietf-protocol'], ['2001:20::1', false, 'ietf-protocol'], ['2001:30::1', false, 'ietf-protocol'],
+  ['2001:1::1', false, 'ietf-protocol'], ['2001:1ff:ffff::1', false, 'ietf-protocol'], ['2001:200::1', true, 'global'],
+  ['100:0:0:1::1', false, 'not-global-unicast'], ['5f00::1', false, 'not-global-unicast'], ['64:ff9b::1', false, 'nat64'],
+  ['64:ff9b::a00:1', false, 'nat64'], ['::ffff:0:0:1', false, 'not-global-unicast'], ['0:0:0:0:ffff:0:0:1', false, 'not-global-unicast'],
+  ['2002:a00:1::1', false, '6to4'], ['2002:808:808::1', false, '6to4'], ['ff0e::1:2', false, 'multicast'],
+  ['192.0.0.9', false, 'ietf-protocol'], ['192.0.0.10', false, 'ietf-protocol'], ['192.0.0.170', false, 'ietf-protocol'],
+  ['192.0.1.1', true, 'global'], ['192.0.3.1', true, 'global'], ['192.88.98.1', true, 'global'], ['192.88.100.1', true, 'global'],
+  ['233.252.0.1', false, 'multicast'], ['198.51.99.1', true, 'global'], ['198.51.101.1', true, 'global'], ['203.0.112.1', true, 'global'],
+  ['203.0.114.1', true, 'global'], ['169.254.0.1', false, 'link-local'], ['0.255.255.255', false, 'this-network'], ['1.0.0.0', true, 'global'],
   // não são endereços válidos: falha fechada
   ['', false, 'invalid-address'], ['not-an-ip', false, 'invalid-address'], ['1.2.3', false, 'invalid-address'], ['1.2.3.4.5', false, 'invalid-address'],
   ['256.1.1.1', false, 'invalid-address'], ['01.2.3.4', false, 'invalid-address'], ['010.0.0.1', false, 'invalid-address'], ['0x7f.0.0.1', false, 'invalid-address'],

@@ -351,6 +351,8 @@ export const classifyIpAddress = (address: unknown): IpClassification => {
   if (prefixMatches(bytes, v6(0x2001), 23)) return blocked('ietf-protocol') // inclui Teredo 2001::/32, ORCHID, benchmarking
   if (prefixMatches(bytes, v6(0x2002), 16)) return blocked('6to4')
   if (prefixMatches(bytes, v6(0x3fff), 20)) return blocked('documentation')
+  // AS112 de delegação direta (RFC 7534/7535): par IPv6 de 192.175.48.0/24, já bloqueado em IPv4 (consistência).
+  if (prefixMatches(bytes, v6(0x2620, 0x4f, 0x8000), 48)) return blocked('as112')
 
   return { family: 6, canonical, public: true, reason: 'global' }
 }

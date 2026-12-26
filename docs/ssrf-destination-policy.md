@@ -1,6 +1,6 @@
 # SSRF — Destination policy (Security 01C.1)
 
-Status: **policy module implemented, not yet wired in.** `backend/src/security/destinationPolicy.ts` is a pure module (no I/O, no DNS, no dependencies). Nothing imports it yet, so production behaviour is unchanged. Wiring happens in later steps (see the roadmap at the end).
+Status: **policy (01C.1) and protected connector (01C.2) implemented, not yet wired in.** `backend/src/security/destinationPolicy.ts` is a pure module (no I/O, no DNS, no dependencies) and `backend/src/security/outboundHttp.ts` is the connector built on it (Node built-ins only). Nothing in the application imports either yet, so production behaviour is unchanged. Wiring happens in later steps (see the roadmap at the end).
 
 ## 1. Decisions
 
@@ -67,7 +67,7 @@ Blocked (`BLOCKED_PORTS`): the WHATWG Fetch "bad ports" list (browsers refuse th
 - The tables are static copies of the IANA special-purpose registries; they must be reviewed periodically.
 - No Unicode normalisation beyond what the WHATWG parser does; non-ASCII hosts end up as punycode and are then validated as names. Homograph/phishing lookalikes are not an SSRF concern and are not handled.
 
-## 5. Design (not implemented): protected connector
+## 5. Design of the protected connector (implemented in 01C.2, see §9)
 
 Goal: an HTTP client for the worker and `POST /:id/check` that cannot reach non-public addresses even under DNS tricks, redirects or reused sockets. A custom `lookup` alone does **not** achieve this (see item 4); each point below is required.
 
@@ -95,8 +95,8 @@ Candidate implementations: Node `http`/`https` with a custom `Agent` (`createCon
 
 ## 7. Roadmap
 
-1. **01C.1 (this step)** — policy module, vectors, docs.
-2. 01C.2 — protected connector (design in §5), swap into `runHealthCheck`, tests with local fake servers and a fake resolver.
+1. **01C.1** — policy module, vectors, docs.
+2. **01C.2 (done, isolated)** — protected connector (§9) with tests; **not** yet swapped into `runHealthCheck`. Integration into checker/worker needs approval (planned together with 01C.4).
 3. 01C.3 — API validation with the policy, quotas and limits (URL length, interval, timeout), restrict method/headers/body.
 4. 01C.4 — worker hardening: concurrency, deadlines, generic errors, URL redaction in alerts, response-body policy.
 5. 01C.5 — read-only report of existing rows that violate the policy, migration plan, end-to-end tests.
@@ -104,3 +104,108 @@ Candidate implementations: Node `http`/`https` with a custom `Agent` (`createCon
 ## 8. Tests
 
 `backend/tests/destinationPolicy.test.ts` — 289 deterministic test cases: 182 URL vectors, 90 address vectors, DNS-answer and remote-address checks, idempotence of normalisation, no-echo of input in messages, and the "syntactically valid ≠ allowed" assertions.
+
+## 9. Protected connector (01C.2)
+
+`backend/src/security/outboundHttp.ts` — `outboundHttp.request({ url, method?, headers?, body?, signal?, limits?, followRedirects?, readBody? })`. No call site yet.
+
+### 9.1 Review of the address tables (01C.2 §1)
+
+Checked against the IANA IPv4 and IPv6 Special-Purpose Address Registries (deterministic static tables, no I/O):
+
+- **IPv4**: every non-global block in the registry is present. No false negatives found.
+- **IPv6**: one false negative found and fixed: `2620:4f:8000::/48` (Direct Delegation AS112) was public while its IPv4 twin `192.175.48.0/24` was blocked → now blocked (`as112`). `2001:3::/32` (AMT), `2001:4:112::/48` (AS112-v6), `2001:2::/48` (benchmarking), `2001:10::/28`, `2001:20::/28`, `2001:30::/28` (ORCHID/Drone ID) all fall inside the blocked `2001::/23` (verified by vectors). `100:0:0:1::/64` (dummy prefix), `5f00::/16` (SRv6 SIDs), SIIT `::ffff:0:0:0/96`, and everything else outside `2000::/3` are rejected by the allow-list.
+- **Deliberate false positives** (blocked although IANA marks them "globally reachable"; no product decision changed): `192.0.0.9/32` and `192.0.0.10/32` (PCP/TURN anycast), `192.31.196.0/24`, `192.52.193.0/24`, `192.175.48.0/24` and `2620:4f:8000::/48` (AS112/AMT anycast infrastructure), `64:ff9b::/96` (NAT64 well-known prefix) and the `2001::/23` exceptions. None is an API a customer would monitor; blocking them is the conservative reading of "fail closed".
+- **Known gap by nature** (cannot be solved with tables): operator-specific NAT64/DNS64 prefixes and ISATAP interface IDs inside public IPv6 prefixes. They require the host to be configured with such a translator; the deployment must not use DNS64.
+- 36 new vectors added (325 policy test cases). Classification and port policy remain pure functions of their input: same input → same output, no clock, no I/O.
+
+### 9.2 Architecture
+
+One request = one loop of **hops** (initial URL + redirects). Each hop is independent and runs the full pipeline:
+
+1. `validateDestinationUrl(url)` — syntax, scheme, credentials, host form, port policy.
+2. **DNS** — own resolver (`dns.lookup(all, verbatim)`), called **once per hop**, raced against the deadline. Every answer goes through `validateResolvedAddresses`; one non-public address (or an empty answer) refuses the whole name. IP literals go through the same address policy.
+3. **TCP** — `net.createConnection({ host: <approved IP> })` with a `lookup` that always fails, so the Node never resolves a name. Up to 4 approved addresses are tried in order; no re-resolution.
+4. **Remote address check** — `socket.remoteAddress` must equal the address that was approved (`isApprovedRemoteAddress`, `::ffff:` tolerant) **before** TLS or HTTP bytes are written. Mismatch → `REMOTE_ADDRESS_MISMATCH`, socket destroyed.
+5. **TLS** (https) — `tls.connect({ socket, servername: <original hostname> })` on the already-verified socket, `rejectUnauthorized: true`, TLS ≥ 1.2, ALPN `http/1.1`, plus an explicit `authorized` check. Certificate and SNI are validated against the hostname, never the IP.
+6. **HTTP/1.1** — `http.request` with `createConnection` returning that socket, `Host` set from the normalised URL, no `Agent`, `Connection: close`, `maxHeaderSize`.
+7. **Body** — stream pipeline `response → wire limiter → [gunzip|inflate|brotli] → decoded limiter → collector`.
+8. All sockets are destroyed in `finally` (and on abort).
+
+### 9.3 Connection and DNS guarantees (and the tests that demonstrate them)
+
+| Guarantee | Evidence |
+| --- | --- |
+| Connection uses only the validated IP | `dns.lookup` spy shows 0 calls while connecting; server sees the peer; resolver called exactly once per hop |
+| Remote address verified | test dialer that really connects but reports another `remoteAddress` → refused and **no request reaches the server** |
+| No second resolution / rebinding | resolver that answers public first and private later: later request refused; no request rides on an earlier socket |
+| Mixed/private/metadata/ULA/mapped answers refused whole | 12 answer shapes, 0 connections opened |
+| Hostname preserved | server records `Host: public.example.com:port` and TLS SNI `public.example.com` |
+| TLS verification intact | wrong-name certificate and untrusted certificate both → `TLS_FAILED`, 0 requests; no code path sets `rejectUnauthorized:false` (static test) |
+| No reuse | `Connection: close`, one server connection per request, no Agent/keepAlive (static test) |
+| No proxy bypass | `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NODE_USE_ENV_PROXY` set to a live local proxy: proxy sees 0 connections; module never reads `process.env` |
+| Fail closed | DNS error/empty answer → `DNS_FAILED`; refused/unreachable → `CONNECT_FAILED` |
+
+As the 01C.1 design warned, a custom `lookup` alone is not relied upon: the dial is by IP and the post-connect check is independent of how the address was obtained. Mutation testing confirmed the tests fail if the remote-address check, the "validate all answers" rule, the downgrade rule, the cross-origin header strip or the decoded limit is removed.
+
+### 9.4 Redirects
+
+Manual (`http.request` never follows). Default limit **3** (hard ceiling 5; caller may only lower). Each hop re-runs the whole pipeline (policy, DNS, connect, remote-address check, TLS). `Location` is rejected if it has control chars, whitespace or `\`; it is resolved against the current URL; only `http`/`https` survive the policy (`ftp:`, `file:`, `gopher:`, `javascript:` → `REDIRECT_BLOCKED`); credentials in the target are refused; blocked ports apply (a redirect to `:6379` is refused). **HTTPS → HTTP is refused** (`REDIRECT_DOWNGRADE`); HTTP → HTTPS is allowed. Loops are detected by the set of normalised URLs visited (`REDIRECT_LOOP`). A 3xx without `Location` is returned as the final response; `followRedirects:false` returns any 3xx unchanged.
+
+Method/body: `303` → GET (HEAD stays HEAD); `301/302` + POST → GET; body dropped. `307/308` keep method and body **only for the same origin**; with a body and a different origin → `REDIRECT_BODY_BLOCKED`. Origin = scheme + host + port.
+
+### 9.5 Resource limits (initial values and impact)
+
+| Limit | Default | Hard ceiling | Rationale / impact on legitimate monitoring |
+| --- | --- | --- | --- |
+| Total deadline (DNS+connect+TLS+redirects+body) | 15 s | 120 s | Replaces axios' idle timeout (S7); the future caller passes the monitor's own timeout. Monitors with timeouts above the ceiling are clamped. |
+| Connect timeout per address | 5 s | 30 s | Bounded by the deadline. |
+| Redirects | 3 | 5 | Typical `http→https→www` chains fit. |
+| Body on the wire | 1 MiB | 10 MiB | Health endpoints answer in KB; larger bodies fail with `RESPONSE_TOO_LARGE`. Use `readBody:false` for status-only checks. |
+| Body after decompression | 1 MiB | 10 MiB | Stops gzip/deflate/brotli bombs (64 MiB of zeros ≈ KB on the wire is cut at 1 MiB). Stacked/unknown encodings are refused. |
+| Response header block | 16 KiB | 64 KiB | Node default; `HEADERS_TOO_LARGE`. |
+| Request body | 256 KiB | 1 MiB | |
+| Request headers | 50 headers, 8 KiB each | | |
+
+Streaming stops and the socket is closed at the limit (tests: a server trying to send 200 MiB is cut early and sees the connection close). Cancellation (deadline or caller `AbortSignal`) aborts the resolver wait, the connect, TLS, the request and the body read, and destroys every socket.
+
+### 9.6 Header and credential policy
+
+- Always set by the connector: `Host`, `Connection: close`, `Accept-Encoding: gzip, deflate, br`, `Content-Length`; defaults `User-Agent: Monitorae-HealthCheck/1.0` and `Accept: */*` (user may override those two).
+- **Refused** (`HEADER_NOT_ALLOWED`): `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `TE`, `Upgrade`, `Trailer`, `Keep-Alive`, `Expect`, `Accept-Encoding`, `Content-Encoding`, `Proxy-*`, `Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`, `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method(-Override)`, `X-Method-Override`, `X-Envoy-*`, HTTP/2 pseudo-headers. Invalid names, CR/LF/NUL or non-Latin-1 values, duplicates (case-insensitive), >50 headers or >8 KiB values → `INVALID_REQUEST`.
+- **Authorization / Cookie / API-key style headers** are sent to the origin the user configured and to same-origin redirects. They are removed on any cross-origin hop (different scheme, host or port): `Authorization`, `Cookie`, `Proxy-Authorization` and any header whose name matches `token|secret|api-key|auth|session|credential|password|signature`. Other custom headers are kept.
+- No cookie jar: `Set-Cookie` is returned to the caller but never stored or replayed.
+- Credentials never go in URLs (policy), and errors never contain URLs, headers, IPs or ports.
+- The public API and the persistence of headers are **unchanged** in this step.
+
+### 9.7 Errors
+
+`OutboundHttpError { code, message (fixed per code), policyCode?, reason?, hop? }`, no `cause`. `reason` is a class (`loopback`, `private`, …), never an address. Connect failures, resets and refusals all collapse into `CONNECT_FAILED` (no port-scan oracle by message; timing differences remain).
+
+### 9.8 Technology decision (dependencies)
+
+No dependency added; the connector uses `node:http`, `node:net`, `node:tls`, `node:dns`, `node:zlib`, `node:stream`.
+
+| | Axios 1.x (current) | Undici | Node built-ins (chosen) |
+| --- | --- | --- | --- |
+| Dial the validated IP and check `remoteAddress` before sending | No hook between connect and request; only an Agent `lookup`, which is not enough (reused sockets, multiple addresses) | Possible via `connect` callback | Native, full control |
+| Redirects revalidated per hop | `follow-redirects` follows internally with its own agents/headers; `beforeRedirect` can only inspect | Interceptors; manual possible | Manual loop, trivial |
+| Wire + decompressed limits, streaming abort | `maxContentLength` applies after buffering decisions; no separate wire limit | Possible | Native pipeline with two limiters |
+| Total deadline | `timeout` is idle-based (S7) | `headersTimeout/bodyTimeout` also idle-based | One `AbortSignal` over everything |
+| Proxies from env | Honoured by default (`proxy:false` needed) | Opt-in | Impossible (we own the socket) |
+| Cost | existing | new dependency + API migration | none |
+
+Axios cannot give verifiable guarantees for points 3–4 and the total deadline without re-implementing the transport; Undici could, at the price of a new dependency whose benefits (HTTP/2, pooling) conflict with the "no reuse" requirement. Built-ins were therefore preferred. Limitations of that choice: HTTP/1.1 only (no HTTP/2-only servers), serial (not parallel happy-eyeballs) address attempts, no connection pooling (every check pays DNS+TCP+TLS).
+
+### 9.9 Remaining risks and limitations
+
+- **Not integrated**: S1–S9 are still exploitable through `checker.ts` until the integration is approved.
+- `dns.lookup` runs on the libuv thread pool (4 threads) and cannot be cancelled: the deadline frees the caller, but a stalled resolver keeps a thread busy. Before wiring into the worker, consider `dns.Resolver` (c-ares, cancellable, own timeout/tries) and/or a larger pool, and the worker concurrency limit (S9). `dns.lookup` also honours the hosts file.
+- Timing side channels (fast refuse vs slow timeout) still reveal reachability of public hosts; unavoidable for a monitor.
+- Failed checks against a public host with an attacker-chosen port can still probe public hosts (blocked-port list narrows, does not remove).
+- The `deps` injection (`createOutboundHttp`) exists for tests; it is guarded by a test that fails if any `src/` file other than the module references the connector, and the production instance takes no configuration. Integration must import `outboundHttp` only.
+- Limits are initial and should be tuned against real monitor data.
+
+### 9.10 Tests
+
+`backend/tests/outboundHttp.test.ts` — 49 tests. **Real**: TCP sockets, HTTP parser, TLS with throw-away certificates generated at test time with `openssl` (skipped if unavailable), gzip/deflate/brotli, timers, aborts, the production connector against literal blocked destinations. **Simulated**: DNS (injected resolver; the real DNS is never queried), and a test-only address policy that accepts exactly `127.0.0.1` so the servers can be local; everything else uses the real policy. No internet, no internal services, no metadata endpoint is contacted.
