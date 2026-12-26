@@ -200,8 +200,8 @@ export type ReplacementEvidence = {
 }
 
 export type ReplacementExpectation = {
-  userId: string
-  createdAt: number
+  /** Payload EXATO (JSON) que esta tentativa grava: userId, createdAt e expiresAt incluídos. */
+  payload: string
   newHash: string
   /** false quando não havia sessão anterior bem formada (não existe marcador nem anterior a conferir). */
   expectPrevious: boolean
@@ -242,7 +242,8 @@ export const classifyReplacement = (
     return evidence.newRaw ? 'inconsistent' : 'not-applied'
   }
 
-  if (record.userId !== expected.userId || record.createdAt !== expected.createdAt) {
+  // Igualdade exata do conteúdo gravado (inclui expiresAt): qualquer divergência é estado inconsistente.
+  if (evidence.newRaw !== expected.payload) {
     return 'inconsistent'
   }
 
@@ -333,7 +334,7 @@ export const createSessionStore = ({ redis, ttlSeconds, now = Date.now, onWarnin
         await redis.set(newKey, payload, 'EX', ttlSeconds)
         return result
       } catch (error) {
-        const verdict = await verify(newKey, null, null, { userId, createdAt, newHash: hashSessionId(sessionId), expectPrevious: false })
+        const verdict = await verify(newKey, null, null, { payload, newHash: hashSessionId(sessionId), expectPrevious: false })
 
         if (verdict === 'confirmed') {
           return result
@@ -359,7 +360,7 @@ export const createSessionStore = ({ redis, ttlSeconds, now = Date.now, onWarnin
         throw new SessionStoreUnavailableError('rejected')
       }
 
-      const verdict = await verify(newKey, previousKey, guardKey, { userId, createdAt, newHash, expectPrevious: true })
+      const verdict = await verify(newKey, previousKey, guardKey, { payload, newHash, expectPrevious: true })
 
       if (verdict === 'confirmed') {
         return result

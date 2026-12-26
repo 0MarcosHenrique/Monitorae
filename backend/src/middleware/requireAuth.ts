@@ -1,7 +1,7 @@
 import { PrismaClient } from '@prisma/client'
 import { FastifyReply, FastifyRequest } from 'fastify'
 import { SessionConfig } from '../config/env'
-import { checkAuthContext, clearSessionCookie, readSessionCookie } from '../lib/sessionCookie'
+import { checkAuthContext, readSessionCookie } from '../lib/sessionCookie'
 import { sendError } from '../lib/response'
 import { SessionStore, SessionStoreUnavailableError } from '../services/session'
 
@@ -29,6 +29,10 @@ type RequireAuthDeps = {
  * Ponto único de validação de sessão: cookie -> sessão no Redis (não expirada)
  * -> usuário ainda existe -> contexto (428/409) -> request.userId. Falha fechada: Redis fora = 503, nunca acesso.
  * O contexto nunca substitui cookie, CSRF nem posse dos dados.
+ *
+ * Respostas PASSIVAS (esta é uma) NUNCA emitem Set-Cookie: o navegador aplica o Set-Cookie de qualquer resposta que
+ * chegue, mesmo atrasada, e uma 401 antiga apagaria o cookie de uma sessão mais nova (SKY-02). Um cookie inválido
+ * permanece no navegador até expirar ou ser substituído por um login/registro; só /logout (explícito) o limpa.
  */
 export const createRequireAuth = ({ sessions, prisma, session, contextSecret, requireContext = true }: RequireAuthDeps) => {
   return async (request: FastifyRequest, reply: FastifyReply) => {
@@ -42,7 +46,6 @@ export const createRequireAuth = ({ sessions, prisma, session, contextSecret, re
       const data = await sessions.get(sessionId)
 
       if (!data) {
-        clearSessionCookie(reply, session)
         return sendError(reply, 'Unauthorized', 401)
       }
 
@@ -50,7 +53,6 @@ export const createRequireAuth = ({ sessions, prisma, session, contextSecret, re
 
       if (!user) {
         await sessions.revoke(sessionId)
-        clearSessionCookie(reply, session)
         return sendError(reply, 'Unauthorized', 401)
       }
 

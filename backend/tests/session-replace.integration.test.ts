@@ -429,7 +429,7 @@ describe('transport failures during replacement (real Redis behind a TCP proxy)'
 
 describe('classifyReplacement (pure)', () => {
   const record = (over: Record<string, unknown> = {}) => JSON.stringify({ userId: USER, createdAt: 10, expiresAt: 20, ...over })
-  const expected = { userId: USER, createdAt: 10, newHash: 'h1', expectPrevious: true }
+  const expected = { payload: JSON.stringify({ userId: USER, createdAt: 10, expiresAt: 20 }), newHash: 'h1', expectPrevious: true }
   const sha = createHash('sha256').update('x').digest('hex')
 
   it('confirms only when the new record is the expected one, the previous is gone and the guard is this attempt', () => {
@@ -443,6 +443,23 @@ describe('classifyReplacement (pure)', () => {
     assert.equal(classifyReplacement({ newRaw: record(), previousRaw: null, guardRaw: sha }, expected), 'inconsistent')
     assert.equal(classifyReplacement({ newRaw: record({ userId: 'other' }), previousRaw: null, guardRaw: 'h1' }, expected), 'inconsistent')
     assert.equal(classifyReplacement({ newRaw: 'garbage', previousRaw: null, guardRaw: 'h1' }, expected), 'inconsistent')
+  })
+
+  it('requires the EXACT payload: a different expiresAt (or any formatting difference) is inconsistent', () => {
+    assert.equal(classifyReplacement({ newRaw: record({ expiresAt: 21 }), previousRaw: null, guardRaw: 'h1' }, expected), 'inconsistent')
+    assert.equal(classifyReplacement({ newRaw: record({ createdAt: 11 }), previousRaw: null, guardRaw: 'h1' }, expected), 'inconsistent')
+    assert.equal(
+      classifyReplacement({ newRaw: JSON.stringify({ expiresAt: 20, createdAt: 10, userId: USER }), previousRaw: null, guardRaw: 'h1' }, expected),
+      'inconsistent',
+    )
+    assert.equal(
+      classifyReplacement({ newRaw: record(), previousRaw: null, guardRaw: null }, { ...expected, expectPrevious: false }),
+      'confirmed',
+    )
+    assert.equal(
+      classifyReplacement({ newRaw: record({ expiresAt: 21 }), previousRaw: null, guardRaw: null }, { ...expected, expectPrevious: false }),
+      'inconsistent',
+    )
   })
 
   it('absent new key means not applied', () => {

@@ -13,6 +13,12 @@
  *   mudou a autenticação ou o servidor recusou o contexto). Operações privadas ESPERAM `GET /me` (compartilhado por
  *   todos os consumidores) antes de sair; nunca se envia mutação com contexto nulo/desconhecido: sem sessão a
  *   chamada falha localmente com 401, sem rede. Uma mutação iniciada sob identidade obsoleta é cancelada, não reenviada.
+ * - Transições explícitas (login, registro, logout): `runAuthTransition` as serializa entre as abas com Web Locks
+ *   (`navigator.locks`), segurando o lock até a resposta ser processada e o estado local atualizado. Assim, a resposta
+ *   (e o Set-Cookie dela) de uma transição antiga nunca chega depois do início de outra. Sem Web Locks só há
+ *   serialização dentro da aba e NÃO há garantia de ordenação entre abas; o cliente revalida a identidade (GET /me)
+ *   depois de cada transição, o que reduz mas não elimina a janela. Respostas passivas (401 de rotas privadas) nunca
+ *   alteram o cookie: o servidor só emite Set-Cookie em login, registro e logout.
  * - Abas: BroadcastChannel avisa as outras abas que "algo mudou" (sem cookies, ids, tokens, senhas ou dados).
  *   Sem BroadcastChannel o comportamento continua seguro (409 do servidor + revalidação ao voltar à aba).
  */
@@ -51,7 +57,33 @@ export type ApiClientDeps = {
   /** Remove o token do modelo antigo (localStorage). Só remove; nunca lê nem grava. */
   removeLegacyToken: () => void
   randomId: () => string
+  /** Web Locks (`navigator.locks`). null/ausente = sem exclusão mútua entre abas (ver runAuthTransition). */
+  locks?: LocksLike | null
+  /** Tempo máximo (ms) de uma transição explícita (requisição + leitura da resposta). Padrão 15 s. */
+  transitionTimeoutMs?: number
+  /** Tempo máximo (ms) esperando o lock de outra aba. Padrão 30 s. */
+  lockAcquireTimeoutMs?: number
 }
+
+export type LocksLike = {
+  request: <T>(
+    name: string,
+    options: { mode?: 'exclusive'; signal?: AbortSignal },
+    callback: () => Promise<T>,
+  ) => Promise<T>
+}
+
+/** A transição não pôde começar (lock ocupado por tempo demais). Nada foi enviado. */
+export class AuthBusyError extends Error {
+  constructor() {
+    super('Another authentication change is still in progress')
+    this.name = 'AuthBusyError'
+  }
+}
+
+export const isAuthBusyError = (error: unknown): error is AuthBusyError => error instanceof AuthBusyError
+
+const AUTH_LOCK_NAME = 'monitorae-auth-transition'
 
 export class StaleSessionError extends Error {
   constructor(reason = 'the session changed while the request was in flight') {
@@ -83,6 +115,11 @@ export const createApiClient = (deps: ApiClientDeps) => {
   let knownUser: unknown = null
   let identityInflight: Promise<IdentityResult> | null = null
   const tabId = deps.randomId()
+  const locks = deps.locks ?? null
+  const transitionTimeoutMs = deps.transitionTimeoutMs ?? 15_000
+  const lockAcquireTimeoutMs = deps.lockAcquireTimeoutMs ?? 30_000
+  /** Fila local (sem Web Locks): serializa as transições desta aba, nunca entre abas. */
+  let localTail: Promise<unknown> = Promise.resolve()
 
   deps.removeLegacyToken()
 
@@ -341,7 +378,85 @@ export const createApiClient = (deps: ApiClientDeps) => {
     return response
   }
 
+  /** true quando as transições são exclusivas entre abas (Web Locks disponíveis). */
+  const hasCrossTabLock = () => locks !== null
+
+  /**
+   * Executa uma transição explícita de autenticação (login, registro, logout) em exclusão mútua. `task` recebe um
+   * `signal` que aborta ao fim de `transitionTimeoutMs`: deve repassá-lo a apiFetch e fazer TODO o processamento da
+   * resposta (inclusive atualizar o estado local e chamar markAuthChanged) dentro dela, pois o lock só é solto depois.
+   * Tempo esgotado na espera = AuthBusyError (nada foi enviado). Tempo esgotado na requisição = a tarefa falha (abort)
+   * e o lock é liberado; o resultado no servidor pode ser desconhecido, então a identidade é revalidada (GET /me).
+   * Sem Web Locks: serializa só dentro desta aba; entre abas não há garantia de ordem.
+   */
+  const runAuthTransition = async <T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    const execute = async () => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), transitionTimeoutMs)
+
+      try {
+        return await task(controller.signal)
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    const revalidate = async () => {
+      // O navegador é a fonte da verdade (cookie); alinha o estado local sem depender do resultado da tarefa.
+      try {
+        await ensureIdentity({ force: true })
+        // Faz o painel de conta adotar o que o navegador realmente tem (ex.: o login chegou ao servidor mas a resposta se perdeu).
+        emit(authResyncEvent)
+      } catch {
+        // sem rede/503: o estado fica como estava; operações privadas voltam a revalidar antes de sair
+      }
+    }
+
+    const guarded = async () => {
+      let failed = false
+
+      try {
+        return await execute()
+      } catch (error) {
+        failed = true
+        throw error
+      } finally {
+        if (failed) {
+          await revalidate()
+        }
+      }
+    }
+
+    if (locks) {
+      const acquire = new AbortController()
+      const timer = setTimeout(() => acquire.abort(), lockAcquireTimeoutMs)
+
+      try {
+        return await locks.request(AUTH_LOCK_NAME, { mode: 'exclusive', signal: acquire.signal }, () => {
+          clearTimeout(timer)
+          return guarded()
+        })
+      } catch (error) {
+        if (acquire.signal.aborted && (error as { name?: string })?.name === 'AbortError') {
+          throw new AuthBusyError()
+        }
+
+        throw error
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    const previous = localTail
+    const current = previous.catch(() => undefined).then(guarded)
+    localTail = current.catch(() => undefined)
+
+    return current
+  }
+
   return {
+    runAuthTransition,
+    hasCrossTabLock,
     apiFetch,
     emitEndpointsChanged,
     getSessionEpoch,
@@ -381,10 +496,13 @@ const browserClient = createApiClient({
       // armazenamento indisponível: nada a limpar
     }
   },
+  locks: hasWindow && typeof navigator !== 'undefined' && navigator.locks ? (navigator.locks as unknown as LocksLike) : null,
   randomId: () => Math.random().toString(36).slice(2) + Date.now().toString(36),
 })
 
 export const apiFetch = browserClient.apiFetch
+export const runAuthTransition = browserClient.runAuthTransition
+export const hasCrossTabLock = browserClient.hasCrossTabLock
 export const emitEndpointsChanged = browserClient.emitEndpointsChanged
 export const getSessionEpoch = browserClient.getSessionEpoch
 export const getContextId = browserClient.getContextId

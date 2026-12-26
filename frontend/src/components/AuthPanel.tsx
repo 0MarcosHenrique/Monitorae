@@ -5,8 +5,10 @@ import {
   apiFetch,
   authResyncEvent,
   ensureIdentity,
+  isAuthBusyError,
   isStaleSessionError,
   markAuthChanged,
+  runAuthTransition,
   sessionConflictEvent,
   sessionExpiredEvent,
 } from '@/lib/api'
@@ -110,34 +112,42 @@ export function AuthPanel() {
 
     startTransition(async () => {
       try {
-        const response = await apiFetch(`/api/auth/${mode}`, {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        })
-        const body = (await response.json()) as AuthResponse
+        // Exclusão mútua entre abas durante TODA a transição: requisição, leitura da resposta e atualização do estado.
+        await runAuthTransition(async (signal) => {
+          const response = await apiFetch(`/api/auth/${mode}`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+            signal,
+          })
+          const body = (await response.json()) as AuthResponse
 
-        if (!response.ok || !body.success) {
-          if (response.status === 409 && body.error === 'Session replacement conflict') {
-            setMessage('Another sign-in from this browser was in progress. Try again.')
-          } else if (response.status === 503) {
-            setMessage(
-              mode === 'register'
-                ? 'Service unavailable. Your account may have been created: try signing in.'
-                : 'Service unavailable. Try again in a moment.',
-            )
-          } else {
-            setMessage(mode === 'login' ? 'Invalid login.' : 'Could not register.')
+          if (!response.ok || !body.success) {
+            if (response.status === 409 && body.error === 'Session replacement conflict') {
+              setMessage('Another sign-in from this browser was in progress. Try again.')
+            } else if (response.status === 503) {
+              setMessage(
+                mode === 'register'
+                  ? 'Service unavailable. Your account may have been created: try signing in.'
+                  : 'Service unavailable. Try again in a moment.',
+              )
+            } else {
+              setMessage(mode === 'login' ? 'Invalid login.' : 'Could not register.')
+            }
+            return
           }
-          return
-        }
 
-        applyUser(body.data.user)
-        form.reset()
-        setMessage('Authenticated.')
-        // Nova sessão: descarta token CSRF e respostas em voo da conta anterior, avisa as outras abas e recarrega o painel.
-        markAuthChanged(body.data.contextId, { user: body.data.user })
+          applyUser(body.data.user)
+          form.reset()
+          setMessage('Authenticated.')
+          // Nova sessão: descarta token CSRF e respostas em voo da conta anterior, avisa as outras abas e recarrega o painel.
+          markAuthChanged(body.data.contextId, { user: body.data.user })
+        })
       } catch (err) {
         if (isStaleSessionError(err)) return
+        if (isAuthBusyError(err)) {
+          setMessage('Another authentication change is in progress. Try again in a moment.')
+          return
+        }
         setMessage('Could not connect to auth API.')
       }
     })
@@ -148,18 +158,20 @@ export function AuthPanel() {
 
     startTransition(async () => {
       try {
-        const response = await apiFetch('/api/auth/logout', { method: 'POST' })
+        await runAuthTransition(async (signal) => {
+          const response = await apiFetch('/api/auth/logout', { method: 'POST', signal })
 
-        if (!response.ok) {
-          setMessage('Could not log out. Try again.')
-          return
-        }
+          if (!response.ok) {
+            setMessage('Could not log out. Try again.')
+            return
+          }
 
-        applyUser(null)
-        markAuthChanged(null)
+          applyUser(null)
+          markAuthChanged(null)
+        })
       } catch (err) {
         if (isStaleSessionError(err)) return
-        setMessage('Could not log out. Try again.')
+        setMessage(isAuthBusyError(err) ? 'Another authentication change is in progress. Try again in a moment.' : 'Could not log out. Try again.')
       }
     })
   }

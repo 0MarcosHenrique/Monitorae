@@ -26,6 +26,9 @@ export const buildApp = async ({ logger = true }: BuildAppOptions = {}) => {
   // Cliente Redis dedicado às sessões: sem fila offline e com timeouts curtos (falha fechada).
   const sessionRedis = createRedisClient('sessions', {
     enableOfflineQueue: false,
+    // Não reenvia sozinho, na reconexão, comandos que não receberam resposta: o resultado fica indeterminado e é
+    // resolvido pela verificação de estado do store (nunca por um reenvio tardio e invisível).
+    autoResendUnfulfilledCommands: false,
     maxRetriesPerRequest: 1,
     connectTimeout: 2000,
     commandTimeout: 2000,

@@ -60,3 +60,10 @@ Record results (browser/version, date) in the PR description.
 23. **Two quick logins:** with the same browser, submit login twice at once (two tabs, same account): one succeeds, the other shows
     "Another sign-in from this browser was in progress. Try again." and the browser ends with exactly one working session.
 24. **Redis ACL/partial failure** is covered by `tests/session-replace.integration.test.ts` on a disposable Redis; do not alter the dev Redis ACL.
+
+## 01B.9 checks (SKY-01 / SKY-02) - real browser, real app
+25. **Stale cookie stays, login works:** sign in, then revoke the session in Redis (or wait for expiry). Reload: the UI shows signed out, DevTools -> Application -> Cookies still shows the old session cookie (the server no longer clears it on 401). Log in: the cookie is replaced and the dashboard loads.
+26. **Old 401 vs new login (two tabs):** in tab 1 use DevTools -> Network "Offline/throttle" or a breakpoint to hold a private request; log in in tab 2; release tab 1. Tab 2 must stay signed in (cookie unchanged, `/me` 200).
+27. **Logout and login from two tabs:** start logout in tab 1 with Network throttled to "Slow 3G"; click login in tab 2 meanwhile. With Web Locks (any current Chrome/Edge/Firefox/Safari) tab 2 waits and ends signed in; check Application -> Cookies and `/me`.
+28. **Browser without Web Locks (or `delete navigator.locks` before load):** repeat 27. A late logout may leave the browser signed out; the page must say so (fail closed), never act as another user. Do not report cross-tab ordering as guaranteed in this mode.
+The scripted version of 25-28 is `tests/browser/auth-races.browser.test.ts` (no UI; real `api.ts`).

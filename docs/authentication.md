@@ -64,6 +64,30 @@ Real limits (availability, never unauthorised access):
 - Everything above relies on Redis being a single logical instance (no cluster/failover guarantees were assumed or tested).
 Tested against a real disposable Redis (ACL denial, TCP proxy for drops/delays, 50-round concurrency): `tests/session-replace.integration.test.ts`.
 
+## Who may write the session cookie (01B.9, SKY-02)
+A browser applies the `Set-Cookie` of **any** response that reaches it, however late, whatever the JavaScript later does with the
+body. So an old response can undo a newer login. The server therefore distinguishes:
+- **Explicit transitions** (the only ones that emit a session `Set-Cookie`): `POST /register` and `POST /login` (create/replace),
+  `POST /logout` (clear, after the revocation was confirmed).
+- **Passive responses** (`requireAuth`: missing/expired/revoked session, deleted user; `GET /me`; every private route): answer
+  `401` **without any `Set-Cookie`**. The session is still validated in Redis on every request; a deleted user's session is revoked.
+  An invalid cookie simply stays in the browser until it expires or the next login/registration replaces it (login with a stale
+  cookie works: the session store accepts a well-formed previous id whose session no longer exists, `OK_NO_PREVIOUS`).
+  Test: `tests/session-cookies.integration.test.ts` (including a static check that only `routes/auth.ts` writes the cookie).
+
+Explicit transitions are serialised in the frontend (`runAuthTransition`, `frontend/src/lib/api.ts`):
+- With **Web Locks** (`navigator.locks`, lock `monitorae-auth-transition`) login, register and logout of all tabs of the profile run
+  one at a time, and the lock is held until the HTTP response has been read **and** the local state/epoch updated. The response (and its
+  `Set-Cookie`) of a transition can therefore not arrive after another transition started. The request aborts after 15 s (the lock is
+  then released and `/me` is revalidated); waiting for another tab's lock longer than 30 s gives "Another authentication change is in progress"
+  and sends nothing.
+- **Without Web Locks** the client serialises only inside one tab and **does not claim cross-tab ordering**: a late logout/login
+  response from another tab may still replace the cookie (a late logout leaves the browser signed out; a late older login leaves the
+  *older* session in the cookie). The system stays fail-closed - `/me` is the truth, a tab whose identity differs is refused by
+  `X-Auth-Context` (409) or cancelled, and the user signs in again - but ordering is not guaranteed. Every failed/aborted transition
+  also revalidates `/me`.
+- Because the failure of a transition is ambiguous (the server may have executed it), the client never repeats a login/logout automatically.
+
 ## Cookies
 | | development | production |
 |---|---|---|

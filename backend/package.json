@@ -28,6 +28,7 @@
   "devDependencies": {
     "@types/node": "^20.12.12",
     "@types/nodemailer": "^8.0.0",
+    "playwright-core": "1.66.1",
     "prisma": "^5.14.0",
     "tsx": "^4.10.5",
     "typescript": "^5.4.5"

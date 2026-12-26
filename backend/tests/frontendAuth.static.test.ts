@@ -64,4 +64,20 @@ describe('frontend does not handle credentials in JavaScript', () => {
       assert.doesNotMatch(text, /document\.cookie/, rel)
     }
   })
+
+  it('login, register and logout always go through the exclusive auth transition (01B.9)', () => {
+    const panel = files.find((f) => f.rel === 'components/AuthPanel.tsx')?.text ?? ''
+
+    assert.match(panel, /runAuthTransition\(/)
+    for (const route of ['/api/auth/${mode}', '/api/auth/logout']) {
+      const at = panel.indexOf(route)
+      assert.ok(at > 0, route)
+      assert.ok(panel.lastIndexOf('runAuthTransition(', at) > panel.lastIndexOf('startTransition(', at) - 1, `${route} is called inside runAuthTransition`)
+    }
+    // Nenhum outro componente chama as rotas de transição diretamente.
+    for (const { rel, text } of files) {
+      if (rel === 'components/AuthPanel.tsx' || rel === 'lib/api.ts') continue
+      assert.doesNotMatch(text, /\/api\/auth\/(login|register|logout)/, rel)
+    }
+  })
 })
