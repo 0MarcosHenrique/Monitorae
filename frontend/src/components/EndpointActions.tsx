@@ -2,11 +2,7 @@
 
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
-import { emitEndpointsChanged, getAuthHeaders } from '@/lib/authToken'
-
-const apiBaseUrl =
-  process.env.NEXT_PUBLIC_BACKEND_URL ||
-  'http://localhost:3001'
+import { apiFetch, emitEndpointsChanged, isStaleSessionError } from '@/lib/api'
 
 type EndpointActionsProps = {
   endpointId: string
@@ -29,10 +25,7 @@ export function EndpointActions({ endpointId, endpointName }: EndpointActionsPro
 
     startTransition(async () => {
       try {
-        const response = await fetch(`${apiBaseUrl}/api/endpoints/${endpointId}`, {
-          method: 'DELETE',
-          headers: getAuthHeaders(),
-        })
+        const response = await apiFetch(`/api/endpoints/${endpointId}`, { method: 'DELETE' })
         const body = await response.json()
 
         if (!response.ok || !body.success) {
@@ -42,7 +35,8 @@ export function EndpointActions({ endpointId, endpointName }: EndpointActionsPro
 
         emitEndpointsChanged()
         router.refresh()
-      } catch {
+      } catch (err) {
+        if (isStaleSessionError(err)) return
         setError('Could not remove')
       }
     })

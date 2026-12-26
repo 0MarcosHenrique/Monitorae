@@ -37,7 +37,7 @@ Backend (names only; see `.env.example` for descriptions):
 DATABASE_URL=
 REDIS_URL=                # must include the Redis password: redis://:<password>@host:6379
 AUTH_TOKEN_SECRET=        # required, 32+ random bytes (hex or base64); the server refuses to start otherwise
-AUTH_TOKEN_TTL_SECONDS=   # optional, 60..2592000 (default 604800)
+AUTH_TOKEN_TTL_SECONDS=   # optional, 60..2592000 (default 604800); absolute session lifetime
 PORT=                     # optional, 1..65535 (default 3001)
 CORS_ORIGINS=             # comma-separated origins; required when NODE_ENV=production
 ALERT_CHANNELS=

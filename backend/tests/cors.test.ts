@@ -18,11 +18,11 @@ after(async () => {
 })
 
 describe('CORS', () => {
-  it('allows an authorized origin and does not enable credentials', async () => {
+  it('allows an authorized origin with credentials (cookie sessions), never a wildcard', async () => {
     const response = await server.inject({ method: 'GET', url: '/ping', headers: { origin: 'https://app.example.com' } })
 
     assert.equal(response.headers['access-control-allow-origin'], 'https://app.example.com')
-    assert.equal(response.headers['access-control-allow-credentials'], undefined)
+    assert.equal(response.headers['access-control-allow-credentials'], 'true')
     assert.match(String(response.headers.vary), /Origin/i)
   })
 
@@ -34,20 +34,20 @@ describe('CORS', () => {
     }
   })
 
-  it('answers a preflight with Authorization for an authorized origin', async () => {
+  it('answers a preflight with X-CSRF-Token for an authorized origin', async () => {
     const response = await server.inject({
       method: 'OPTIONS',
       url: '/echo',
       headers: {
         origin: 'http://localhost:3000',
         'access-control-request-method': 'POST',
-        'access-control-request-headers': 'authorization,content-type',
+        'access-control-request-headers': 'x-csrf-token,content-type',
       },
     })
 
     assert.equal(response.statusCode, 204)
     assert.equal(response.headers['access-control-allow-origin'], 'http://localhost:3000')
-    assert.match(String(response.headers['access-control-allow-headers']).toLowerCase(), /authorization/)
+    assert.match(String(response.headers['access-control-allow-headers']).toLowerCase(), /x-csrf-token/)
     assert.match(String(response.headers['access-control-allow-methods']), /POST/)
     assert.notEqual(response.headers['access-control-allow-origin'], '*')
   })
@@ -59,7 +59,7 @@ describe('CORS', () => {
       headers: {
         origin: 'https://evil.example.com',
         'access-control-request-method': 'POST',
-        'access-control-request-headers': 'authorization',
+        'access-control-request-headers': 'x-csrf-token',
       },
     })
 

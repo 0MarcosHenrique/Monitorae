@@ -1,12 +1,8 @@
 'use client'
 
 import { FormEvent, useState, useTransition } from 'react'
-import { emitEndpointsChanged, getAuthHeaders } from '@/lib/authToken'
+import { apiFetch, emitEndpointsChanged, isStaleSessionError } from '@/lib/api'
 import type { Endpoint } from '@/components/DashboardClient'
-
-const apiBaseUrl =
-  process.env.NEXT_PUBLIC_BACKEND_URL ||
-  'http://localhost:3001'
 
 type EndpointEditFormProps = {
   endpoint: Endpoint
@@ -52,12 +48,8 @@ export function EndpointEditForm({ endpoint, onCancel, onSaved }: EndpointEditFo
 
     startTransition(async () => {
       try {
-        const response = await fetch(`${apiBaseUrl}/api/endpoints/${endpoint.id}`, {
+        const response = await apiFetch(`/api/endpoints/${endpoint.id}`, {
           method: 'PUT',
-          headers: {
-            ...getAuthHeaders(),
-            'Content-Type': 'application/json',
-          },
           body: JSON.stringify(payload),
         })
         const body = await response.json()
@@ -69,7 +61,8 @@ export function EndpointEditForm({ endpoint, onCancel, onSaved }: EndpointEditFo
 
         emitEndpointsChanged()
         onSaved()
-      } catch {
+      } catch (err) {
+        if (isStaleSessionError(err)) return
         setMessage('Could not save changes.')
       }
     })

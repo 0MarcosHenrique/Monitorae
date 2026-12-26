@@ -1,6 +1,6 @@
 'use client'
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { AuthPanel } from '@/components/AuthPanel'
 import { EndpointActions } from '@/components/EndpointActions'
@@ -8,7 +8,7 @@ import { EndpointEditForm } from '@/components/EndpointEditForm'
 import { EndpointForm } from '@/components/EndpointForm'
 import { RunCheckButton } from '@/components/RunCheckButton'
 import { ThemeToggle } from '@/components/ThemeToggle'
-import { authChangedEvent, clearAuthToken, endpointsChangedEvent, getAuthHeaders, getAuthToken } from '@/lib/authToken'
+import { apiFetch, authChangedEvent, endpointsChangedEvent, isStaleSessionError } from '@/lib/api'
 
 export type HealthCheck = {
   statusCode: number | null
@@ -36,10 +36,6 @@ type ApiResponse = {
   data: Endpoint[]
   error: unknown
 }
-
-const apiBaseUrl =
-  process.env.NEXT_PUBLIC_BACKEND_URL ||
-  'http://localhost:3001'
 
 function formatDate(value: string | null) {
   if (!value) {
@@ -93,26 +89,25 @@ export function DashboardClient() {
   const [isAuthenticatedView, setIsAuthenticatedView] = useState(false)
   const [editingEndpointId, setEditingEndpointId] = useState<string | null>(null)
 
-  const loadEndpoints = useCallback(async () => {
-    const token = getAuthToken()
-    setIsAuthenticatedView(Boolean(token))
+  // Só a resposta da requisição mais recente pode atualizar a tela (evita corrida entre cargas).
+  const latestRequest = useRef(0)
 
-    if (!token) {
-      setEndpoints([])
-      setError(null)
-      setIsLoading(false)
-      return
-    }
+  const loadEndpoints = useCallback(async () => {
+    const requestId = ++latestRequest.current
+    const isCurrent = () => requestId === latestRequest.current
 
     try {
-      const response = await fetch(`${apiBaseUrl}/api/endpoints`, {
-        cache: 'no-store',
-        headers: getAuthHeaders(),
-      })
+      const response = await apiFetch('/api/endpoints')
+
+      if (!isCurrent()) {
+        return
+      }
 
       if (response.status === 401) {
-        // Token expirado ou inválido: limpa e volta ao estado "sem login".
-        clearAuthToken()
+        // Sem sessão (nunca logou, expirou ou foi revogada): estado "sem login", sem dados antigos.
+        setIsAuthenticatedView(false)
+        setEndpoints([])
+        setError(null)
         return
       }
 
@@ -124,34 +119,54 @@ export function DashboardClient() {
 
       const payload = (await response.json()) as ApiResponse
 
+      if (!isCurrent()) {
+        return
+      }
+
       if (!payload.success) {
         setError('API response was not successful')
         setEndpoints([])
         return
       }
 
+      setIsAuthenticatedView(true)
       setEndpoints(payload.data)
       setError(null)
     } catch (err) {
+      if (isStaleSessionError(err) || !isCurrent()) {
+        return
+      }
+
       setError(err instanceof Error ? err.message : 'Could not connect to API')
       setEndpoints([])
     } finally {
-      setIsLoading(false)
+      if (isCurrent()) {
+        setIsLoading(false)
+      }
     }
   }, [])
 
   useEffect(() => {
     void loadEndpoints()
 
+    // Troca de conta/login/logout: limpa imediatamente os dados da conta anterior e recarrega.
+    const handleAuthChanged = () => {
+      setEndpoints([])
+      setEditingEndpointId(null)
+      setError(null)
+      setIsAuthenticatedView(false)
+      setIsLoading(true)
+      void loadEndpoints()
+    }
     const handleRefresh = () => {
       void loadEndpoints()
     }
 
-    window.addEventListener(authChangedEvent, handleRefresh)
+    window.addEventListener(authChangedEvent, handleAuthChanged)
     window.addEventListener(endpointsChangedEvent, handleRefresh)
 
     return () => {
-      window.removeEventListener(authChangedEvent, handleRefresh)
+      window.removeEventListener(authChangedEvent, handleAuthChanged)
       window.removeEventListener(endpointsChangedEvent, handleRefresh)
     }
   }, [loadEndpoints])

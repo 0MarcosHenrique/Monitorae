@@ -2,11 +2,7 @@
 
 import { FormEvent, useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
-import { emitEndpointsChanged, getAuthHeaders } from '@/lib/authToken'
-
-const apiBaseUrl =
-  process.env.NEXT_PUBLIC_BACKEND_URL ||
-  'http://localhost:3001'
+import { apiFetch, emitEndpointsChanged, isStaleSessionError } from '@/lib/api'
 
 type SubmitState = {
   type: 'idle' | 'success' | 'error'
@@ -62,12 +58,8 @@ export function EndpointForm() {
 
     startTransition(async () => {
       try {
-        const response = await fetch(`${apiBaseUrl}/api/endpoints`, {
+        const response = await apiFetch('/api/endpoints', {
           method: 'POST',
-          headers: {
-            ...getAuthHeaders(),
-            'Content-Type': 'application/json',
-          },
           body: JSON.stringify(payload),
         })
 
@@ -91,6 +83,7 @@ export function EndpointForm() {
         emitEndpointsChanged()
         router.refresh()
       } catch (error) {
+        if (isStaleSessionError(error)) return
         setState({
           type: 'error',
           message: error instanceof Error ? error.message : 'Could not connect to the API.',

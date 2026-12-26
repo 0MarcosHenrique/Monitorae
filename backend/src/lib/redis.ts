@@ -1,4 +1,4 @@
-import Redis from 'ioredis'
+import Redis, { RedisOptions } from 'ioredis'
 import { config } from '../config'
 import { logSafeError } from './safeLog'
 
@@ -8,8 +8,8 @@ import { logSafeError } from './safeLog'
  */
 export const redisConnectionOptions = config.redis
 
-export const createRedisClient = (label: string) => {
-  const client = new Redis(redisConnectionOptions)
+export const createRedisClient = (label: string, overrides: RedisOptions = {}) => {
+  const client = new Redis({ ...redisConnectionOptions, ...overrides })
 
   client.on('error', (error) => logSafeError('REDIS', error, { client: label }))
 

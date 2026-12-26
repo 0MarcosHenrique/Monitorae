@@ -73,6 +73,12 @@ export const logSafeError = (scope: string, error: unknown, context: SafeContext
 
 /** Opções de redaction do logger do Fastify (pino): headers sensíveis nunca saem em claro. */
 export const loggerRedactOptions = {
-  paths: ['req.headers.authorization', 'req.headers.cookie', 'res.headers["set-cookie"]'],
+  paths: [
+    'req.headers.authorization',
+    'req.headers.cookie',
+    'req.headers["x-csrf-token"]',
+    'req.headers["x-auth-context"]',
+    'res.headers["set-cookie"]',
+  ],
   censor: '[REDACTED]',
 }

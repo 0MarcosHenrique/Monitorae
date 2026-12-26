@@ -115,6 +115,27 @@ describe('CORS_ORIGINS', () => {
   })
 })
 
+describe('session cookies configuration', () => {
+  it('uses plain cookie names and no Secure flag in development', () => {
+    const { session } = loadConfig(validEnv())
+
+    assert.deepEqual(session, { ttlSeconds: session.ttlSeconds, cookieName: 'monitorae_session', csrfCookieName: 'monitorae_csrf', secureCookies: false })
+  })
+
+  it('uses __Host- prefixed Secure cookies in production and requires https origins', () => {
+    const { session } = loadConfig(validEnv({ NODE_ENV: 'production', CORS_ORIGINS: 'https://app.example.com' }))
+
+    assert.equal(session.cookieName, '__Host-monitorae_session')
+    assert.equal(session.csrfCookieName, '__Host-monitorae_csrf')
+    assert.equal(session.secureCookies, true)
+    assert.ok(issuesOf(validEnv({ NODE_ENV: 'production', CORS_ORIGINS: 'http://app.example.com' })).some((i) => i.includes('https in production')))
+  })
+
+  it('reuses AUTH_TOKEN_TTL_SECONDS as the absolute session lifetime', () => {
+    assert.equal(loadConfig(validEnv({ AUTH_TOKEN_TTL_SECONDS: '7200' })).session.ttlSeconds, 7200)
+  })
+})
+
 describe('REDIS_URL', () => {
   it('is required and must include a strong password', () => {
     assert.ok(issuesOf(validEnv({ REDIS_URL: undefined })).some((i) => i.includes('REDIS_URL is required')))
