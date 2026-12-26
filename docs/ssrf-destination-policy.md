@@ -1,6 +1,6 @@
 # SSRF — Destination policy (Security 01C.1)
 
-Status: **policy (01C.1) and protected connector (01C.2) implemented, not yet wired in.** `backend/src/security/destinationPolicy.ts` is a pure module (no I/O, no DNS, no dependencies) and `backend/src/security/outboundHttp.ts` is the connector built on it (Node built-ins only). Nothing in the application imports either yet, so production behaviour is unchanged. Wiring happens in later steps (see the roadmap at the end).
+Status: **policy (01C.1), protected connector (01C.2) and checker integration (01C.3) implemented.** `backend/src/security/destinationPolicy.ts` is a pure module (no I/O, no DNS, no dependencies) and `backend/src/security/outboundHttp.ts` is the connector built on it (Node built-ins only). Since 01C.3 `runHealthCheck` (manual checks and the worker) goes through the connector. API validation, quotas and alerts are still pending (see the roadmap at the end).
 
 ## 1. Decisions
 
@@ -96,7 +96,8 @@ Candidate implementations: Node `http`/`https` with a custom `Agent` (`createCon
 ## 7. Roadmap
 
 1. **01C.1** — policy module, vectors, docs.
-2. **01C.2 (done, isolated)** — protected connector (§9) with tests; **not** yet swapped into `runHealthCheck`. Integration into checker/worker needs approval (planned together with 01C.4).
+2. **01C.2 (done)** — protected connector (§9) with tests.
+3. **01C.3 (done)** — checker integration, c-ares DNS, truncating body mode (§10).
 3. 01C.3 — API validation with the policy, quotas and limits (URL length, interval, timeout), restrict method/headers/body.
 4. 01C.4 — worker hardening: concurrency, deadlines, generic errors, URL redaction in alerts, response-body policy.
 5. 01C.5 — read-only report of existing rows that violate the policy, migration plan, end-to-end tests.
@@ -199,8 +200,8 @@ Axios cannot give verifiable guarantees for points 3–4 and the total deadline 
 
 ### 9.9 Remaining risks and limitations
 
-- **Not integrated**: S1–S9 are still exploitable through `checker.ts` until the integration is approved.
-- `dns.lookup` runs on the libuv thread pool (4 threads) and cannot be cancelled: the deadline frees the caller, but a stalled resolver keeps a thread busy. Before wiring into the worker, consider `dns.Resolver` (c-ares, cancellable, own timeout/tries) and/or a larger pool, and the worker concurrency limit (S9). `dns.lookup` also honours the hosts file.
+- (01C.2 text) The connector was isolated at that point; it is now used by the checker (§10).
+- (Resolved in 01C.3, §10.2) the DNS thread-pool exposure of `dns.lookup`: production now uses c-ares.
 - Timing side channels (fast refuse vs slow timeout) still reveal reachability of public hosts; unavoidable for a monitor.
 - Failed checks against a public host with an attacker-chosen port can still probe public hosts (blocked-port list narrows, does not remove).
 - The `deps` injection (`createOutboundHttp`) exists for tests; it is guarded by a test that fails if any `src/` file other than the module references the connector, and the production instance takes no configuration. Integration must import `outboundHttp` only.
@@ -209,3 +210,64 @@ Axios cannot give verifiable guarantees for points 3–4 and the total deadline 
 ### 9.10 Tests
 
 `backend/tests/outboundHttp.test.ts` — 49 tests. **Real**: TCP sockets, HTTP parser, TLS with throw-away certificates generated at test time with `openssl` (skipped if unavailable), gzip/deflate/brotli, timers, aborts, the production connector against literal blocked destinations. **Simulated**: DNS (injected resolver; the real DNS is never queried), and a test-only address policy that accepts exactly `127.0.0.1` so the servers can be local; everything else uses the real policy. No internet, no internal services, no metadata endpoint is contacted.
+
+## 10. Checker integration (01C.3)
+
+### 10.1 How `runHealthCheck` uses the connector
+
+`backend/src/services/checker.ts` no longer imports axios or any HTTP client. Every execution (the BullMQ worker through `processEndpointHealthCheck`, and `POST /api/endpoints/:id/check`) calls `outboundHttp.request(...)`, so the destination policy runs **at execution time** for every check, including URLs stored before the protection existed, and on every redirect hop. A blocked destination yields a normal DOWN check (`statusCode null`, `responseBody null`, fixed message) and never a connection. Public interface (`CheckerOptions`, `CheckerResult`, `runHealthCheck`) is unchanged.
+
+Tests reach local servers by replacing `outboundHttp.request` with `mock.method(...)` inside the test (a test-cell monkeypatch). There is no environment variable, option, parameter or exported setter that relaxes the policy; static tests assert that `checker.ts` imports no HTTP client, reads no `process.env`, and that no other `src/` file builds a connector.
+
+### 10.2 DNS and thread-pool analysis
+
+| Option | Thread pool | Cancellable | Hosts file / nsswitch | Verdict |
+| --- | --- | --- | --- | --- |
+| `dns.lookup` (getaddrinfo, 01C.2) | Uses the 4-thread libuv pool shared with fs, zlib and **scrypt/pbkdf2 (authentication)**. A handful of slow lookups can stall logins. | No (deadline only frees the caller) | Honoured | Replaced |
+| `dns.Resolver` (c-ares) | **Not used** | Yes (`cancel()`, wired to the deadline), own timeout/tries | Ignored | **Adopted** |
+| Concurrency cap on lookups | Mitigates, does not remove | n/a | n/a | Not needed with c-ares; worker concurrency stays 1 |
+| Total deadline | Orthogonal; already in place | | | Kept |
+
+`createCaresResolver` queries A and AAAA with a fresh `Resolver` per lookup (so `cancel()` only affects that lookup), 2 s timeout × 2 tries, cancelled on abort. It fails only if neither family returns addresses; every answer then goes through the all-or-nothing validation, so a broken AAAA can never add an unvalidated address. Tests use a real local UDP DNS server: end-to-end resolution, NXDOMAIN, private/metadata/ULA/CGNAT/mixed answers, a silent server cut by the deadline, and 16 hanging lookups while `pbkdf2` keeps completing (thread pool free). Behaviour change to be aware of: names defined only in a hosts file or via mDNS/nsswitch no longer resolve (irrelevant for public monitors, and safer). Worker concurrency was **not** increased.
+
+### 10.3 Compatibility with the previous axios behaviour
+
+| Aspect | Result |
+| --- | --- |
+| Methods GET/POST/PUT/PATCH/DELETE, headers, JSON body | Preserved. Object bodies → JSON + `Content-Type: application/json`; string bodies as-is (+ `application/x-www-form-urlencoded` for POST/PUT/PATCH when none set); numeric/boolean header values are stringified; other header value types make the check DOWN ("Configuração da requisição inválida"). |
+| Default `Accept` | `application/json, text/plain, */*` as axios sent (user can override). `User-Agent` is now `Monitorae-HealthCheck/1.0` (was `axios/x`). |
+| Status, latency, `expectedStatus` | Preserved. Latency still includes DNS+connect+TLS. |
+| `responseBody` | Same shape as axios `response.data`: JSON bodies are re-serialised compactly, text raw, empty/falsy JSON (`0`, `false`, `null`, `""`) → `null`; first 1000 characters. `expectedBodyContains` is evaluated on that stored (≤1000 chars) value, exactly as before. |
+| Body always read | Yes: `responseBody` is stored for every check, so `readBody:false` was **not** adopted (it would change stored data). |
+| Large bodies | Before: fully buffered (150 MB measured in 01C.0). Now: reading stops at 1 MiB on the wire or after decompression, the socket is closed and the check keeps its status (`onBodyLimit: 'truncate'`); a big healthy page is not turned DOWN by size. The strict `error` mode remains the connector default. |
+| Timeout | Before: idle timeout (`timeout` ms between bytes). Now: **total deadline** of `timeout` ms (DNS to last byte), capped at 120 s. Message unchanged (`Timeout após Nms`). A slow-but-steady response that used to pass now times out at `timeout`. |
+| Redirects | Before: axios followed up to 5. Now: up to 3, each hop revalidated; HTTPS→HTTP refused; cross-origin drops credentials. |
+| GET with a body | Body is dropped (axios sent it). |
+| User headers | `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `Accept-Encoding`, `Proxy-*`, `X-Forwarded-*` etc. are refused (check DOWN, "Header não permitido…"). Monitors that configured them will start failing; this is intended (01C.2 §9.6). |
+| Error messages | Existing texts kept (`Timeout após Nms`, `DNS não resolveu`, `Erro de conexão`); new fixed texts for blocked destinations, redirects, TLS and oversized/invalid responses. None contains a URL, address, port, header or secret. |
+
+### 10.4 Review items checked before integrating (01C.3 §1)
+
+- Redirect to a **public IPv6 literal** works (tested with a simulated network; `Host: [2606:4700:4700::1111]:port`).
+- DNS answers are validated whole (mixed, private, ULA, CGNAT, metadata) with a real c-ares query path and with injected answers.
+- The connected address is the approved one (`remoteAddress` check, 01C.2), unchanged.
+- TLS still verifies hostname/certificate (01C.2 tests untouched and passing).
+- **Bypass paths**: the checker has none left. The same protections hold for all methods (matrix test: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS; redirects 301/302/303/307/308 to blocked targets). Not changed here: `alertNotifier.ts` still uses axios for Discord/Telegram webhooks (out of scope of this step; see risks).
+- No inconsistency in the connector needed correction beyond the additions below.
+
+### 10.5 Additions to the connector
+
+`onBodyLimit: 'truncate'` (with `truncated` in the response), a manual body reader replacing the stream pipeline (backpressure, limits on the wire and after decompression, closes the socket at the limit), and the c-ares resolver as the production resolver. 01C.2 behaviour (error mode) is unchanged and its tests still pass.
+
+### 10.6 Residual risks (after 01C.3)
+
+- API validation still accepts any `z.string().url()` (S1 entry point): internal URLs can be *saved* (they now fail as DOWN at runtime). Quotas, interval/timeout bounds (S8) and worker concurrency (S9) are untouched.
+- Alerts: `alertNotifier.ts` webhook calls still use axios; webhook URLs come from server configuration (not from monitor URLs), but the DOWN alert message still contains the monitor URL verbatim (S5 redaction pending).
+- Stored monitors with a blocked URL, credentials in the URL, or forbidden headers will now be DOWN; an inventory report of such rows is planned for 01C.5.
+- `expectedBodyContains` only sees the first 1000 characters (legacy behaviour, preserved on purpose).
+- Timing side channels and public-host port probing (see §9.9) remain.
+- Public hosts that need HTTP/2-only, or connection reuse for performance, are not supported.
+
+### 10.7 Tests
+
+`backend/tests/checker.test.ts` (22), `backend/tests/outboundHttp.dns.test.ts` (9), `backend/tests/checker.integration.test.ts` (7, disposable Postgres+Redis; API and BullMQ worker), plus the existing connector/policy suites. Real vs simulated is stated in each file header.

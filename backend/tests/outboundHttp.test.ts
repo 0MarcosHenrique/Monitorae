@@ -962,13 +962,15 @@ describe('outbound HTTP: structural guarantees (no production bypass)', () => {
   const sources = (dir: string): string[] =>
     fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? sources(path.join(dir, entry.name)) : entry.name.endsWith('.ts') ? [path.join(dir, entry.name)] : []))
 
-  it('application code does not import the connector yet, and createOutboundHttp is used nowhere in src/ besides its own module', () => {
+  it('only checker.ts uses the connector, only through the production instance; createOutboundHttp is never used by application code', () => {
     for (const file of sources(srcDir)) {
       if (file.endsWith(`${path.sep}outboundHttp.ts`)) continue
 
       const text = fs.readFileSync(file, 'utf8')
 
-      assert.ok(!/outboundHttp|createOutboundHttp/.test(text), `${file} references the connector`)
+      assert.ok(!/createOutboundHttp|createCaresResolver/.test(text), `${file} builds its own connector`)
+
+      if (/outboundHttp/.test(text)) assert.ok(file.endsWith(`${path.sep}checker.ts`), `${file} references the connector`)
     }
   })
 
@@ -987,10 +989,11 @@ describe('outbound HTTP: structural guarantees (no production bypass)', () => {
     assert.equal(validateResolvedAddresses(['127.0.0.1']).allowed, false)
   })
 
-  it('does not change existing check code: checker, runner and notifier remain untouched by this module', () => {
-    for (const file of ['services/checker.ts', 'services/healthCheckRunner.ts', 'services/alertNotifier.ts']) {
-      assert.ok(!fs.readFileSync(path.join(srcDir, file), 'utf8').includes('security/'), file)
-    }
+  it('the health checker no longer uses axios and calls the connector', () => {
+    const checker = fs.readFileSync(path.join(srcDir, 'services', 'checker.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+
+    assert.ok(!/axios/.test(checker))
+    assert.ok(/outboundHttp\.request\(/.test(checker))
   })
 })
 

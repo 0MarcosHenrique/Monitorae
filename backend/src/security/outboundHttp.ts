@@ -22,8 +22,7 @@
 import dns from 'node:dns'
 import http from 'node:http'
 import net from 'node:net'
-import { Transform, Writable } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
+import { PassThrough } from 'node:stream'
 import tls from 'node:tls'
 import zlib from 'node:zlib'
 import {
@@ -186,6 +185,11 @@ export type OutboundRequest = {
   followRedirects?: boolean
   /** Padrão true. Com false, a conexão é encerrada logo depois dos headers (checagem só de status). */
   readBody?: boolean
+  /**
+   * O que fazer quando o corpo passa dos limites: 'error' (padrão) recusa; 'truncate' para de ler, fecha a conexão e
+   * devolve os primeiros bytes (`truncated: true`), útil para health checks que só precisam do status e do início.
+   */
+  onBodyLimit?: 'error' | 'truncate'
 }
 
 export type OutboundResponse = {
@@ -201,6 +205,8 @@ export type OutboundResponse = {
   /** Bytes do corpo na rede / depois de descomprimir. */
   bytesOnWire: number
   bytesDecoded: number
+  /** true se o corpo foi cortado no limite (somente com onBodyLimit: 'truncate'). */
+  truncated: boolean
   durationMs: number
 }
 
@@ -301,12 +307,34 @@ const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =>
     )
   })
 
-/** DNS do sistema, todas as famílias, sem reordenar (o resultado inteiro será validado). */
-export const systemResolver: Resolver = async (hostname) => {
-  const records = await dns.promises.lookup(hostname, { all: true, verbatim: true })
+/**
+ * DNS de produção: c-ares (`dns.Resolver`), NÃO `getaddrinfo`. Motivos: (1) não usa o thread pool do libuv (4 threads,
+ * compartilhado com fs, zlib e crypto/scrypt da autenticação), então consultas lentas não travam o resto do processo;
+ * (2) cancelável (`cancel()` ao estourar o prazo), com timeout/tentativas próprios; (3) ignora o arquivo hosts e o
+ * nsswitch local. Consulta A e AAAA; falha só se NENHUMA família devolver endereços. Todas as respostas seguem para
+ * a validação "tudo ou nada", então uma família quebrada nunca introduz um endereço não validado.
+ */
+export const createCaresResolver = (options: { timeoutMs?: number; tries?: number; servers?: string[] } = {}): Resolver =>
+  async (hostname, signal) => {
+    const resolver = new dns.promises.Resolver({ timeout: options.timeoutMs ?? 2000, tries: options.tries ?? 2 })
 
-  return records.map((record) => record.address)
-}
+    if (options.servers) resolver.setServers(options.servers)
+
+    const cancel = () => resolver.cancel()
+
+    signal.addEventListener('abort', cancel, { once: true })
+
+    try {
+      const [v4, v6] = await Promise.allSettled([resolver.resolve4(hostname), resolver.resolve6(hostname)])
+      const addresses = [...(v4.status === 'fulfilled' ? v4.value : []), ...(v6.status === 'fulfilled' ? v6.value : [])]
+
+      if (addresses.length === 0) throw new Error('no addresses')
+
+      return addresses
+    } finally {
+      signal.removeEventListener('abort', cancel)
+    }
+  }
 
 /** Conexão TCP direta ao IP. Passa um `lookup` que sempre falha: se algo tentasse resolver nomes, a conexão quebraria. */
 const defaultDialer: Dialer = (address, port, { signal, timeoutMs }) =>
@@ -361,6 +389,97 @@ type HopResult =
   | { kind: 'response'; response: Omit<OutboundResponse, 'url' | 'redirects' | 'durationMs'> }
   | { kind: 'redirect'; status: number; location: string }
 
+// ───────────────────────────── leitura do corpo ─────────────────────────────
+
+type BodyRead = { body: Buffer; wire: number; decoded: number; truncated: boolean }
+
+/**
+ * Lê o corpo em stream com limite na rede (comprimido) e depois de descomprimir. Ao estourar um limite: recusa
+ * (padrão) ou, em modo `truncate`, guarda o que cabe, fecha a conexão e devolve `truncated: true`. Nunca lê além
+ * do limite (a conexão é destruída), respeita backpressure e não deixa o descompressor acumular saída.
+ */
+const readResponseBody = (
+  response: http.IncomingMessage,
+  decoder: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | undefined,
+  limits: OutboundLimits,
+  truncate: boolean,
+  fail: (code: OutboundErrorCode) => OutboundHttpError,
+): Promise<BodyRead> =>
+  new Promise<BodyRead>((resolve, reject) => {
+    const sink: NodeJS.ReadWriteStream & { destroy: () => unknown } = decoder ?? new PassThrough()
+    const chunks: Buffer[] = []
+    let wire = 0
+    let decoded = 0
+    let truncated = false
+    let settled = false
+
+    const finish = (error?: OutboundHttpError) => {
+      if (settled) return
+
+      settled = true
+      response.destroy()
+      sink.destroy()
+
+      if (error) reject(error)
+      else resolve({ body: Buffer.concat(chunks), wire, decoded, truncated })
+    }
+
+    sink.on('data', (chunk: Buffer) => {
+      if (settled) return
+
+      const room = limits.maxDecodedBytes - decoded
+
+      if (chunk.length > room) {
+        if (!truncate) return finish(fail('DECODED_TOO_LARGE'))
+
+        if (room > 0) {
+          chunks.push(chunk.subarray(0, room))
+          decoded += room
+        }
+
+        truncated = true
+
+        return finish()
+      }
+
+      decoded += chunk.length
+      chunks.push(chunk)
+    })
+    sink.on('end', () => finish())
+    sink.on('error', () => (truncated ? finish() : finish(fail(decoder ? 'DECOMPRESSION_FAILED' : 'PROTOCOL_ERROR'))))
+
+    response.on('data', (chunk: Buffer) => {
+      if (settled || truncated) return
+
+      const room = limits.maxResponseBytes - wire
+      let piece = chunk
+
+      if (chunk.length > room) {
+        if (!truncate) return finish(fail('RESPONSE_TOO_LARGE'))
+
+        piece = chunk.subarray(0, Math.max(room, 0))
+        truncated = true
+      }
+
+      wire += piece.length
+
+      const flowing = piece.length > 0 ? sink.write(piece) : true
+
+      if (truncated) {
+        sink.end()
+        response.destroy()
+      } else if (!flowing) {
+        response.pause()
+        sink.once('drain', () => response.resume())
+      }
+    })
+    response.on('end', () => sink.end())
+    response.on('error', () => (truncated ? undefined : finish(fail('PROTOCOL_ERROR'))))
+    response.on('close', () => {
+      if (!response.complete && !truncated) finish(fail('PROTOCOL_ERROR'))
+    })
+  })
+
 // ───────────────────────────── fábrica ─────────────────────────────
 
 export const createOutboundHttp = (deps: OutboundHttpDeps): OutboundHttp => {
@@ -377,6 +496,7 @@ export const createOutboundHttp = (deps: OutboundHttpDeps): OutboundHttp => {
       hop: number
       followRedirects: boolean
       readBody: boolean
+      truncate: boolean
     },
   ): Promise<HopResult> => {
     const { signal, limits, hop } = options
@@ -516,9 +636,10 @@ export const createOutboundHttp = (deps: OutboundHttpDeps): OutboundHttp => {
       }
 
       // 5) Corpo em stream, com limite na rede e depois de descomprimir.
+      let body: Buffer = Buffer.alloc(0)
       let wire = 0
       let decoded = 0
-      let body: Buffer = Buffer.alloc(0)
+      let truncated = false
       const hasBody = options.method !== 'HEAD' && status >= 200 && status !== 204 && status !== 304
 
       if (!options.readBody || !hasBody) {
@@ -527,7 +648,7 @@ export const createOutboundHttp = (deps: OutboundHttpDeps): OutboundHttp => {
         const encodingHeader = String(headers['content-encoding'] ?? 'identity').trim().toLowerCase()
         const declared = Number(headers['content-length'])
 
-        if (Number.isFinite(declared) && declared > limits.maxResponseBytes) throw fail('RESPONSE_TOO_LARGE')
+        if (!options.truncate && Number.isFinite(declared) && declared > limits.maxResponseBytes) throw fail('RESPONSE_TOO_LARGE')
 
         const decoder =
           encodingHeader === 'identity' || encodingHeader === ''
@@ -542,48 +663,12 @@ export const createOutboundHttp = (deps: OutboundHttpDeps): OutboundHttp => {
 
         if (decoder === null) throw fail('UNSUPPORTED_ENCODING')
 
-        const limiter = (max: number, code: OutboundErrorCode, count: (size: number) => number) =>
-          new Transform({
-            transform(chunk: Buffer, _encoding, callback) {
-              if (count(chunk.length) > max) {
-                callback(fail(code))
-              } else {
-                callback(null, chunk)
-              }
-            },
-          })
-        const chunks: Buffer[] = []
-        const collector = new Writable({
-          write(chunk: Buffer, _encoding, callback) {
-            chunks.push(chunk)
-            callback()
-          },
-        })
-        const wireLimiter = limiter(limits.maxResponseBytes, 'RESPONSE_TOO_LARGE', (size) => (wire += size))
-        const decodedLimiter = limiter(limits.maxDecodedBytes, 'DECODED_TOO_LARGE', (size) => (decoded += size))
+        const read = await readResponseBody(response, decoder, limits, options.truncate, fail)
 
-        try {
-          if (decoder) {
-            await pipeline(response, wireLimiter, decoder, decodedLimiter, collector)
-          } else {
-            await pipeline(response, wireLimiter, collector)
-            decoded = wire
-          }
-        } catch (error) {
-          if (signal.aborted) throw signal.reason
-
-          if (error instanceof OutboundHttpError) throw error
-
-          const code = (error as NodeJS.ErrnoException)?.code ?? ''
-
-          if (decoder && (code.startsWith('Z_') || code.startsWith('ERR_BROTLI') || code === 'ERR__ERROR_FORMAT_PADDING_1')) {
-            throw fail('DECOMPRESSION_FAILED')
-          }
-
-          throw fail('PROTOCOL_ERROR')
-        }
-
-        body = Buffer.concat(chunks)
+        body = read.body
+        wire = read.wire
+        decoded = read.decoded
+        truncated = read.truncated
       }
 
       return {
@@ -596,6 +681,7 @@ export const createOutboundHttp = (deps: OutboundHttpDeps): OutboundHttp => {
           remoteAddress,
           bytesOnWire: wire,
           bytesDecoded: decoded,
+          truncated,
         },
       }
     } catch (error) {
@@ -676,6 +762,7 @@ export const createOutboundHttp = (deps: OutboundHttpDeps): OutboundHttp => {
           hop: redirects,
           followRedirects,
           readBody: input.readBody !== false,
+          truncate: input.onBodyLimit === 'truncate',
         })
 
         if (result.kind === 'response') {
@@ -735,6 +822,6 @@ export const createOutboundHttp = (deps: OutboundHttpDeps): OutboundHttp => {
  * (quando for integrada, em etapa futura). Não há como alterá-la por configuração.
  */
 export const outboundHttp: OutboundHttp = createOutboundHttp({
-  resolver: systemResolver,
+  resolver: createCaresResolver(),
   addressPolicy: validateResolvedAddresses,
 })
