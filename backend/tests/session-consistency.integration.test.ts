@@ -19,7 +19,7 @@ after(async () => {
   if (!skip) await t?.teardown()
 })
 
-const endpointPayload = (name = 'Monitor') => ({ name, url: 'http://127.0.0.1:9/health', interval: 60 })
+const endpointPayload = (name = 'Monitor') => ({ name, url: 'https://api.example.com/health', interval: 60 })
 const sessionKey = (sessionId: string) => `monitorae:session:${createHash('sha256').update(sessionId).digest('hex')}`
 const isValid = async (sessionId: string) => (await new Tab(t.app, new Map([[SESSION_COOKIE, sessionId]])).req('GET', '/api/auth/me', { context: null })).statusCode === 200
 

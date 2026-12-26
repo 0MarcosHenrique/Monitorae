@@ -2,6 +2,7 @@ import { prisma } from '../lib/prisma'
 import { createRedisClient } from '../lib/redis'
 import { runHealthCheck } from './checker'
 import { createAndDispatchAlerts } from './alertNotifier'
+import { describeMonitor, sanitizeAlertText } from './alertMessages'
 
 const publisher = createRedisClient('publisher')
 
@@ -39,7 +40,7 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint) 
 
   const existing = await prisma.endpoint.findUnique({
     where: { id: endpoint.id },
-    select: { currentStatus: true, isActive: true },
+    select: { currentStatus: true, isActive: true, name: true },
   })
 
   if (!existing || !existing.isActive) {
@@ -70,7 +71,7 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint) 
   })
 
   if (hasStatusChanged && newStatus === 'DOWN') {
-    const message = `Endpoint ${endpoint.url} is DOWN. Error: ${result.errorMessage || result.statusCode}`
+    const message = sanitizeAlertText(`Endpoint ${describeMonitor(existing.name, endpoint.url)} is DOWN. Error: ${result.errorMessage || result.statusCode}`)
 
     await createAndDispatchAlerts({
       endpointId: endpoint.id,
@@ -94,7 +95,7 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint) 
     await createAndDispatchAlerts({
       endpointId: endpoint.id,
       type: 'UP_AGAIN',
-      message: `Endpoint ${endpoint.url} recovered.`,
+      message: sanitizeAlertText(`Endpoint ${describeMonitor(existing.name, endpoint.url)} recovered.`),
     })
 
     const lastIncident = await prisma.incident.findFirst({

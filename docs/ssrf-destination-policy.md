@@ -1,6 +1,6 @@
 # SSRF — Destination policy (Security 01C.1)
 
-Status: **policy (01C.1), protected connector (01C.2) and checker integration (01C.3) implemented.** `backend/src/security/destinationPolicy.ts` is a pure module (no I/O, no DNS, no dependencies) and `backend/src/security/outboundHttp.ts` is the connector built on it (Node built-ins only). Since 01C.3 `runHealthCheck` (manual checks and the worker) goes through the connector. API validation, quotas and alerts are still pending (see the roadmap at the end).
+Status: **policy (01C.1), protected connector (01C.2), checker integration (01C.3) and API/worker/alert hardening (01C.4) implemented.** `backend/src/security/destinationPolicy.ts` is a pure module (no I/O, no DNS, no dependencies) and `backend/src/security/outboundHttp.ts` is the connector built on it (Node built-ins only). Since 01C.3 `runHealthCheck` (manual checks and the worker) goes through the connector. API validation, quotas and alerts are still pending (see the roadmap at the end).
 
 ## 1. Decisions
 
@@ -271,3 +271,69 @@ Tests reach local servers by replacing `outboundHttp.request` with `mock.method(
 ### 10.7 Tests
 
 `backend/tests/checker.test.ts` (22), `backend/tests/outboundHttp.dns.test.ts` (9), `backend/tests/checker.integration.test.ts` (7, disposable Postgres+Redis; API and BullMQ worker), plus the existing connector/policy suites. Real vs simulated is stated in each file header.
+
+## 11. API validation, limits, worker and alerts (01C.4)
+
+### 11.1 API validation (complementary to execution-time protection)
+
+`validators/endpoint.ts` applies `validateDestinationUrl` to `url` on create **and** edit (only to the field being changed), with no DNS: DNS and the connected address are still validated on every execution, which remains mandatory. Credentials in URLs, private/loopback/metadata/odd-notation hosts, non-HTTP schemes, blocked ports and URLs over 2048 characters are rejected before persisting, with messages that name the rule and never repeat the input. Headers use the same policy as the connector (`security/headerPolicy.ts`): transport/proxy/routing headers are refused, `Authorization`/`Cookie`/API-key headers stay allowed for public APIs. Header and body sizes are bounded.
+
+### 11.2 Limits (current → new, with rationale)
+
+| Limit | Before | Now | Rationale / impact |
+| --- | --- | --- | --- |
+| Active monitors per user | unlimited | **25** | 25 monitors at the minimum interval = 0.83 checks/s per user. With the worker capacity below (4 slots, ~0.5 s per check ≈ 8 checks/s) about 10 users at full quota saturate one worker; scale is added with more workers. Existing users above 25 keep their monitors (never deleted) but cannot create more. |
+| Minimum interval | 10 s | **30 s** | Each check holds a worker slot and may consume bandwidth on a third party's server; 30 s still detects an outage within half a minute. Existing monitors below 30 s keep running; editing them requires choosing ≥ 30 s (name-only edits still work). |
+| Maximum interval | none | **86,400 s** | Bounds the BullMQ repeat period (avoids absurd values). |
+| Timeout | 1 s – unlimited | **1 s – 30 s** (execution also clamps legacy values to 30 s) | A health check slower than 30 s is unhealthy by any practical standard, and a slot is never held longer than that (plus DB time). Default stays 10 s. |
+| URL length | none | **2,048** | Same cap as the policy; fits every real URL. |
+| Headers | unlimited | **20 headers, 4 KiB per value, 8 KiB total** | A JWT/API key is < 4 KiB; the stored job config stays small. |
+| Body | unlimited | **64 KiB (JSON)** | Health-check payloads are tiny; Fastify's global 1 MiB limit still applies first. |
+| `expectedBodyContains` | unlimited | **500 chars** | It is matched against the first 1,000 characters of the response. |
+| Expected statuses | unlimited | **20** | |
+| Manual checks | unlimited | **10 per user per minute** (Redis, atomic) + **8 in flight per API process** | A manual check runs in the API process, outside the worker's limits; 10/min covers interactive use. Over the limit: `429` + `Retry-After`; Redis unavailable: `503` (fails closed). |
+
+All values are constants in `security/limits.ts` (no environment variable or request field can change them). They are product decisions to be confirmed by the owner; changing one is a one-line edit.
+
+### 11.3 Quota under concurrency
+
+Creation runs in a transaction that first takes `pg_advisory_xact_lock(hashtextextended(userId, 0))`, then counts the user's active monitors and inserts. Creations of the same user are serialized (other users do not wait), so the count cannot be overtaken by parallel requests: a test fires 40 parallel creations for one user and exactly 25 succeed. No schema change or migration was needed.
+
+### 11.4 Worker
+
+Findings: concurrency was 1 (default), so one slow monitor delayed every other user for up to its whole timeout, completed jobs were never pruned (unbounded Redis growth), and each job carried the monitor's URL, headers (including `Authorization`) and body in Redis.
+
+Changes (no new architecture; same BullMQ queue):
+- **Concurrency 4 per worker** with a **per-user cap of 2 simultaneous checks** (Redis counter with a 60 s safety TTL, valid across workers). Excess jobs of a user are *delayed* 2–2.5 s (`DelayedError`), not dropped, so a user with many slow monitors can use at most 2 of the 4 slots. Tested: 4 slow monitors of one user + 1 healthy monitor of another → the healthy one is checked in < 1.8 s and the slow ones never exceed 2 in parallel.
+- Jobs now carry **only `endpointId`**; the worker reads the current configuration from the database, so no URL/header/body secret sits in Redis and an edit applies to jobs already queued. Old jobs with extra fields still work (extras ignored).
+- **Stale jobs** (waiting more than max(2 × interval, 60 s) past their scheduled time) are discarded instead of replayed in a burst after a backlog.
+- `removeOnComplete {100, 1 h}` and `removeOnFail {200, 24 h}` bound Redis growth; delivery attempts unchanged (2).
+- The connector deadline (≤ 30 s) still bounds every check.
+- **REL-05 (`removeEndpointJob` never matches) is untouched**, as instructed. It still lets obsolete repeatable jobs accumulate and an interval change keeps the old cadence alive; the stale-job and ignore-inactive guards limit the damage but do not fix it. It needs its own approved step.
+
+### 11.5 Alerts
+
+- DOWN / UP_AGAIN messages no longer contain the monitor URL: they show the monitor name and `protocol//host[:port]` only (no credentials, path or query, where tokens live). The text is stripped of control/invisible characters and limited in length; the monitor name cannot inject lines.
+- **Discord**: the webhook must be `https://discord.com|discordapp.com|canary.discord.com|ptb.discord.com/api[/vN]/webhooks/<id>/<token>`, no credentials/port/query; anything else is refused without a connection (`WEBHOOK_NOT_ALLOWED` in logs, the value is never logged). The payload sets `allowed_mentions: { parse: [] }`, so a monitor named `@everyone` cannot ping.
+- **Telegram**: fixed host `api.telegram.org`; the bot token and chat id are validated by format before building the URL.
+- Both channels now go through the protected connector: DNS and IP validation, no proxies or environment variables (previously axios honoured `HTTP(S)_PROXY`; operators behind a mandatory proxy must note this), **redirects are not followed** (a 3xx counts as a failed delivery), 10 s total deadline, 64 KiB response limit.
+- The message (user-influenced text) only travels in the POST body; it cannot change the destination.
+- **E-mail** uses nodemailer with operator-provided SMTP settings; it never contacts a user-controlled destination and its subject is fixed. Not changed beyond sanitizing the text.
+- Alert delivery failures log only channel, category, code and HTTP status (`logSafeError`).
+
+### 11.6 DNS partial failures (review item)
+
+A name with an answer for one family and a timeout/SERVFAIL/REFUSED for the other is now **inconclusive** and fails closed (`DNS_FAILED`) instead of proceeding with half the answer; a plain NODATA for one family is normal (IPv4-only hosts keep working). Truncated bodies with `expectedBodyContains`: the expected text is looked up in the first 1,000 characters of what was read (≤ 1 MiB); if it is missing and the body was cut, the error says so. A cut body cannot produce a false UP (the text must really be present), only a false DOWN for content far into the response.
+
+### 11.7 Inventory of existing monitors
+
+`security/endpointInventory.ts` classifies stored monitors with the same schema the API uses ("would this be accepted today?") and counts users over quota. `scripts/endpoint-inventory.ts` reads rows from stdin and prints only ids and violation codes (never URLs, headers or bodies). It is read-only; nothing is deleted or modified.
+
+### 11.8 Residual risks
+
+- Public hosts can still be probed on non-blocked ports, and timing side channels remain.
+- `expectedBodyContains` only sees 1,000 characters (legacy behaviour).
+- REL-05 as above; no job-level fairness beyond the per-user cap (BullMQ OSS has no groups); a user with 25 slow monitors can still delay their own checks.
+- A worker killed mid-check leaves its per-user counter until the 60 s TTL expires.
+- Legacy monitors that violate the policy keep failing as DOWN at runtime until their owners fix them.
+- E-mail/SMTP and database/Redis traffic are outside this connector by design.

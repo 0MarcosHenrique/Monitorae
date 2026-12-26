@@ -315,6 +315,39 @@ describe('runHealthCheck on the protected connector', () => {
     await waitUntil(() => fx.closedSockets >= 1)
   })
 
+  it('15. expectedBodyContains with truncated bodies: found near the start → UP; beyond the read limit → DOWN and says the body was truncated', async () => {
+    const fx = await serve((req, res) => {
+      res.writeHead(200)
+      res.write(req.url === '/start' ? 'needle-at-start' : '')
+      res.end(`${'A'.repeat(2 * 1024 * 1024)}needle-at-end`)
+    })
+    const found = await check({ url: `http://public.example.com:${fx.port}/start`, expectedBodyContains: 'needle-at-start', timeout: 5000 })
+    const missing = await check({ url: `http://public.example.com:${fx.port}/end`, expectedBodyContains: 'needle-at-end', timeout: 5000 })
+
+    assert.deepEqual([found.isUp, found.errorMessage], [true, null])
+    assert.deepEqual([missing.isUp, missing.statusCode], [false, 200])
+    assert.match(missing.errorMessage ?? '', /não contém: "needle-at-end" \(resposta truncada/)
+
+    const small = await serve((req, res) => (res.writeHead(200), res.end('short body without it')))
+    const plain = await check({ url: `http://public.example.com:${small.port}/`, expectedBodyContains: 'needle' })
+
+    assert.doesNotMatch(plain.errorMessage ?? '', /truncada/)
+  })
+
+  it('timeout is clamped to the 30 s ceiling for legacy monitors, and a missing/invalid timeout falls back to the connector default', async () => {
+    const seen: (number | undefined)[] = []
+
+    mock.method(outboundHttp, 'request', async (request: { limits?: { deadlineMs?: number } }) => {
+      seen.push(request.limits?.deadlineMs)
+
+      return { status: 200, headers: {}, body: Buffer.from('ok') } as never
+    })
+
+    for (const timeout of [86_400_000, 5000, 0, Number.NaN, -3]) await check({ url: 'https://api.example.com/', timeout })
+
+    assert.deepEqual(seen, [30_000, 5000, undefined, undefined, undefined])
+  })
+
   it('compressed bodies are decoded transparently for expectedBodyContains', async () => {
     const fx = await serve((req, res) => (res.writeHead(200, { 'content-encoding': 'gzip' }), res.end(zlib.gzipSync('{"status":"ready"}'))))
 

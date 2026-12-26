@@ -130,12 +130,12 @@ export function EndpointForm() {
 
         <label>
           <span>Interval</span>
-          <input name="interval" type="number" min={10} step={5} defaultValue={60} required />
+          <input name="interval" type="number" min={30} max={86400} step={5} defaultValue={60} required />
         </label>
 
         <label>
           <span>Timeout</span>
-          <input name="timeout" type="number" min={1000} step={500} defaultValue={10000} required />
+          <input name="timeout" type="number" min={1000} max={30000} step={500} defaultValue={10000} required />
         </label>
 
         <label className="field-wide">

@@ -32,6 +32,7 @@ import {
   type DestinationAllowed,
   type ResolvedAddressesResult,
 } from './destinationPolicy'
+import { HEADER_NAME, HEADER_VALUE_FORBIDDEN, isForbiddenHeaderName } from './headerPolicy'
 
 // ───────────────────────────── erros ─────────────────────────────
 
@@ -229,14 +230,6 @@ export type OutboundHttp = {
 
 // ───────────────────────────── headers ─────────────────────────────
 
-const FORBIDDEN_HEADERS: ReadonlySet<string> = new Set([
-  'host', 'connection', 'content-length', 'transfer-encoding', 'te', 'upgrade', 'trailer', 'keep-alive', 'expect',
-  'accept-encoding', 'content-encoding', 'forwarded', 'via', 'x-real-ip', 'x-original-url', 'x-rewrite-url',
-  'x-http-method', 'x-http-method-override', 'x-method-override', 'http2-settings',
-])
-const FORBIDDEN_HEADER_PREFIXES = ['proxy-', 'x-forwarded-', 'x-envoy-', ':']
-const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
-const HEADER_VALUE_FORBIDDEN = /[^\t\u0020-\u007e\u0080-\u00ff]/
 const MAX_HEADER_COUNT = 50
 const MAX_HEADER_VALUE = 8 * KIB
 /** Headers que nunca atravessam para outra origem num redirect (credenciais e afins). */
@@ -260,7 +253,7 @@ const buildHeaders = (input: Record<string, string> | undefined): Record<string,
 
     if (!HEADER_NAME.test(rawName) && !rawName.startsWith(':')) throw new OutboundHttpError('INVALID_REQUEST')
 
-    if (FORBIDDEN_HEADERS.has(name) || FORBIDDEN_HEADER_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+    if (isForbiddenHeaderName(name)) {
       throw new OutboundHttpError('HEADER_NOT_ALLOWED')
     }
 
@@ -311,7 +304,7 @@ const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =>
  * DNS de produção: c-ares (`dns.Resolver`), NÃO `getaddrinfo`. Motivos: (1) não usa o thread pool do libuv (4 threads,
  * compartilhado com fs, zlib e crypto/scrypt da autenticação), então consultas lentas não travam o resto do processo;
  * (2) cancelável (`cancel()` ao estourar o prazo), com timeout/tentativas próprios; (3) ignora o arquivo hosts e o
- * nsswitch local. Consulta A e AAAA; falha só se NENHUMA família devolver endereços. Todas as respostas seguem para
+ * nsswitch local. Consulta A e AAAA; falha se NENHUMA família devolver endereços ou se qualquer família der resposta inconclusiva (timeout, SERVFAIL, REFUSED). Todas as respostas seguem para
  * a validação "tudo ou nada", então uma família quebrada nunca introduz um endereço não validado.
  */
 export const createCaresResolver = (options: { timeoutMs?: number; tries?: number; servers?: string[] } = {}): Resolver =>
@@ -326,6 +319,17 @@ export const createCaresResolver = (options: { timeoutMs?: number; tries?: numbe
 
     try {
       const [v4, v6] = await Promise.allSettled([resolver.resolve4(hostname), resolver.resolve6(hostname)])
+
+      // Ausência definitiva (NXDOMAIN/NODATA) numa família é normal. Qualquer outra falha (timeout, SERVFAIL,
+      // REFUSED...) torna a resposta INCONCLUSIVA: falha fechada em vez de seguir com metade das informações.
+      for (const result of [v4, v6]) {
+        if (result.status === 'rejected') {
+          const code = (result.reason as NodeJS.ErrnoException | undefined)?.code
+
+          if (code !== 'ENODATA' && code !== 'ENOTFOUND') throw new Error('inconclusive answer')
+        }
+      }
+
       const addresses = [...(v4.status === 'fulfilled' ? v4.value : []), ...(v6.status === 'fulfilled' ? v6.value : [])]
 
       if (addresses.length === 0) throw new Error('no addresses')

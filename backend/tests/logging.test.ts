@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import { createServer, Server } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { Writable } from 'node:stream'
-import { after, before, describe, it } from 'node:test'
+import { after, afterEach, before, describe, it, mock } from 'node:test'
 import axios, { AxiosError } from 'axios'
 import Fastify from 'fastify'
 import { deliverAlert } from '../src/services/alertNotifier'
 import { runHealthCheck } from '../src/services/checker'
+import { OutboundHttpError, outboundHttp } from '../src/security/outboundHttp'
 import { describeError, logSafeError, loggerRedactOptions, safeUrlLabel } from '../src/lib/safeLog'
 
 // Credenciais FICTÍCIAS e identificáveis: nenhuma delas pode aparecer nos logs capturados.
@@ -93,8 +94,15 @@ describe('describeError / safeUrlLabel', () => {
 })
 
 describe('alert delivery failures', () => {
-  it('logs only safe fields when a webhook returns an error (credentials in URL and header)', async () => {
-    process.env.DISCORD_WEBHOOK_URL = `http://${FAKE_USER}:${FAKE_PASSWORD}@${baseUrl.replace('http://', '')}/webhooks/${FAKE_TOKEN}`
+  const DISCORD_URL = `https://discord.com/api/webhooks/123456789012345678/${FAKE_TOKEN}`
+
+  afterEach(() => mock.restoreAll())
+
+  // 01C.4: os alertas passam pelo conector protegido e o destino precisa obedecer à política do canal. Estes testes
+  // trocam só `outboundHttp.request` (simulado) para provocar a resposta/falha de rede; a configuração é validada de verdade.
+  it('logs only safe fields when a webhook returns an error status', async () => {
+    process.env.DISCORD_WEBHOOK_URL = DISCORD_URL
+    mock.method(outboundHttp, 'request', async () => ({ status: 500, body: Buffer.from(`error ${FAKE_TOKEN}`) }) as never)
 
     let sent = true
     const captured = await captureConsoleError(async () => {
@@ -111,7 +119,10 @@ describe('alert delivery failures', () => {
   })
 
   it('logs only safe fields on a connection failure', async () => {
-    process.env.DISCORD_WEBHOOK_URL = `http://127.0.0.1:1/webhooks/${FAKE_TOKEN}`
+    process.env.DISCORD_WEBHOOK_URL = DISCORD_URL
+    mock.method(outboundHttp, 'request', async () => {
+      throw new OutboundHttpError('CONNECT_FAILED')
+    })
 
     const captured = await captureConsoleError(async () => {
       await deliverAlert('DISCORD', 'message')
@@ -120,6 +131,75 @@ describe('alert delivery failures', () => {
     assert.match(captured, /network/)
     assertClean(captured)
     assert.ok(!captured.includes('127.0.0.1'), 'internal address leaked into the log')
+  })
+
+  it('refuses webhook destinations outside the channel policy without connecting, and never logs the value', async () => {
+    const calls = mock.method(outboundHttp, 'request', async () => ({ status: 204, body: Buffer.alloc(0) }) as never)
+    const bad = [
+      `http://127.0.0.1:1/webhooks/${FAKE_TOKEN}`, `http://${FAKE_USER}:${FAKE_PASSWORD}@discord.com/api/webhooks/123456789012345678/${FAKE_TOKEN}`,
+      `https://discord.com.evil.example/api/webhooks/123456789012345678/${FAKE_TOKEN}`, `https://evil.example/api/webhooks/123456789012345678/${FAKE_TOKEN}`,
+      `http://discord.com/api/webhooks/123456789012345678/${FAKE_TOKEN}`, `https://discord.com:8443/api/webhooks/123456789012345678/${FAKE_TOKEN}`,
+      `https://discord.com/api/webhooks/123456789012345678/${FAKE_TOKEN}?redirect=http://10.0.0.1/`, `https://discord.com/other/path/${FAKE_TOKEN}`,
+      `https://10.0.0.1/api/webhooks/123456789012345678/${FAKE_TOKEN}`, 'not a url',
+    ]
+
+    for (const url of bad) {
+      process.env.DISCORD_WEBHOOK_URL = url
+
+      let sent = true
+      const captured = await captureConsoleError(async () => {
+        sent = await deliverAlert('DISCORD', 'message')
+      })
+
+      assert.equal(sent, false, url)
+      assert.match(captured, /WEBHOOK_NOT_ALLOWED/)
+      assertClean(captured)
+      assert.ok(!captured.includes('127.0.0.1') && !captured.includes('evil.example'))
+    }
+
+    assert.equal(calls.mock.callCount(), 0)
+  })
+
+  it('Telegram: token and chat id are validated by format; a good configuration posts JSON to the fixed host', async () => {
+    const calls = mock.method(outboundHttp, 'request', async () => ({ status: 200, body: Buffer.alloc(0) }) as never)
+
+    process.env.TELEGRAM_BOT_TOKEN = '../evil?x=1'
+    process.env.TELEGRAM_CHAT_ID = '12345'
+    assert.equal(await captureConsoleError(async () => void (await deliverAlert('TELEGRAM', 'm'))).then((out) => /WEBHOOK_NOT_ALLOWED/.test(out)), true)
+    process.env.TELEGRAM_BOT_TOKEN = '123456789:ABCdefGhIJKlmNoPQRstuVWXyz0123456789'
+    process.env.TELEGRAM_CHAT_ID = '12345; drop'
+    assert.equal(await captureConsoleError(async () => void (await deliverAlert('TELEGRAM', 'm'))).then((out) => /WEBHOOK_NOT_ALLOWED/.test(out)), true)
+    assert.equal(calls.mock.callCount(), 0)
+
+    process.env.TELEGRAM_CHAT_ID = '-100123456'
+    assert.equal(await deliverAlert('TELEGRAM', 'hello'), true)
+
+    const request = calls.mock.calls[0]?.arguments[0] as { url: string; method: string; body: string; followRedirects: boolean }
+
+    assert.equal(request.url, 'https://api.telegram.org/bot123456789:ABCdefGhIJKlmNoPQRstuVWXyz0123456789/sendMessage')
+    assert.deepEqual([request.method, request.followRedirects], ['POST', false])
+    assert.deepEqual(JSON.parse(request.body), { chat_id: '-100123456', text: 'hello' })
+  })
+
+  it('Discord: message goes only in the body, with mentions disabled, and redirects are never followed', async () => {
+    process.env.DISCORD_WEBHOOK_URL = DISCORD_URL
+
+    const calls = mock.method(outboundHttp, 'request', async () => ({ status: 302, headers: { location: 'http://10.0.0.1/' }, body: Buffer.alloc(0) }) as never)
+    let sent = true
+    const captured = await captureConsoleError(async () => {
+      sent = await deliverAlert('DISCORD', '@everyone <@123> Endpoint "x\u0000y" is DOWN\u202e')
+    })
+    const request = calls.mock.calls[0]?.arguments[0] as { url: string; body: string; followRedirects: boolean; headers: Record<string, string>; limits: { maxResponseBytes: number; deadlineMs: number } }
+    const payload = JSON.parse(request.body)
+
+    assert.equal(sent, false)
+    assert.match(captured, /500|302/)
+    assert.equal(request.url, DISCORD_URL)
+    assert.equal(request.followRedirects, false)
+    assert.deepEqual(payload.allowed_mentions, { parse: [] })
+    assert.ok(!/[\u0000\u202e]/.test(payload.content))
+    assert.deepEqual(Object.keys(request.headers), ['Content-Type'])
+    assert.ok(request.limits.maxResponseBytes <= 64 * 1024 && request.limits.deadlineMs <= 10_000)
   })
 
   it('logSafeError never prints the error object', async () => {

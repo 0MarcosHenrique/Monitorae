@@ -962,7 +962,9 @@ describe('outbound HTTP: structural guarantees (no production bypass)', () => {
   const sources = (dir: string): string[] =>
     fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? sources(path.join(dir, entry.name)) : entry.name.endsWith('.ts') ? [path.join(dir, entry.name)] : []))
 
-  it('only checker.ts uses the connector, only through the production instance; createOutboundHttp is never used by application code', () => {
+  it('only the checker and the alert notifier call the connector, through the production instance; createOutboundHttp is never used by application code', () => {
+    const callers = ['checker.ts', 'alertNotifier.ts']
+
     for (const file of sources(srcDir)) {
       if (file.endsWith(`${path.sep}outboundHttp.ts`)) continue
 
@@ -970,7 +972,8 @@ describe('outbound HTTP: structural guarantees (no production bypass)', () => {
 
       assert.ok(!/createOutboundHttp|createCaresResolver/.test(text), `${file} builds its own connector`)
 
-      if (/outboundHttp/.test(text)) assert.ok(file.endsWith(`${path.sep}checker.ts`), `${file} references the connector`)
+      // safeLog.ts importa apenas a CLASSE de erro (para descrevê-la sem vazar dados), nunca o cliente.
+      if (/outboundHttp\.request|\boutboundHttp\b\s*[,}]/.test(text)) assert.ok(callers.some((name) => file.endsWith(`${path.sep}${name}`)), `${file} references the connector`)
     }
   })
 

@@ -2,6 +2,8 @@ import { FastifyInstance, FastifyReply } from 'fastify'
 import { prisma } from '../lib/prisma'
 import { describeError } from '../lib/safeLog'
 import { RequireAuth } from '../middleware/requireAuth'
+import { LIMITS } from '../security/limits'
+import type { ManualCheckLimiter } from '../services/manualCheckLimiter'
 import { processEndpointHealthCheck } from '../services/healthCheckRunner'
 import { addEndpointJob, removeEndpointJob } from '../workers/scheduler'
 import {
@@ -26,7 +28,11 @@ const sendError = (reply: FastifyReply, error: unknown, statusCode: number) => {
   })
 }
 
-export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth }: { requireAuth: RequireAuth }) => {
+class QuotaExceededError extends Error {}
+
+export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth, manualCheckLimiter }: { requireAuth: RequireAuth; manualCheckLimiter: ManualCheckLimiter }) => {
+  let manualChecksInFlight = 0
+
   // Toda rota de endpoints exige sessão válida; request.userId vem da sessão, nunca do cliente.
   fastify.addHook('preHandler', requireAuth)
 
@@ -108,6 +114,24 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth }: 
         return sendError(reply, 'Invalid ID format', 400)
       }
 
+      const decision = await manualCheckLimiter(request.userId)
+
+      if (!decision.allowed) {
+        if (decision.reason === 'unavailable') {
+          return sendError(reply, 'Service temporarily unavailable', 503)
+        }
+
+        reply.header('Retry-After', String(decision.retryAfterSeconds))
+
+        return sendError(reply, `Too many manual checks. Try again in ${decision.retryAfterSeconds} seconds.`, 429)
+      }
+
+      if (manualChecksInFlight >= LIMITS.manualChecksInFlight) {
+        reply.header('Retry-After', '5')
+
+        return sendError(reply, 'The server is busy running checks. Try again shortly.', 429)
+      }
+
       const endpoint = await prisma.endpoint.findFirst({
         where: { id: result.data.id, userId: request.userId, isActive: true },
       })
@@ -116,7 +140,15 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth }: 
         return sendError(reply, 'Endpoint not found', 404)
       }
 
-      const processed = await processEndpointHealthCheck(endpoint)
+      manualChecksInFlight += 1
+
+      let processed: Awaited<ReturnType<typeof processEndpointHealthCheck>>
+
+      try {
+        processed = await processEndpointHealthCheck(endpoint)
+      } finally {
+        manualChecksInFlight -= 1
+      }
 
       if (!processed) {
         return sendError(reply, 'Endpoint not found', 404)
@@ -137,17 +169,33 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth }: 
         return sendError(reply, result.error.format(), 400)
       }
 
-      const endpoint = await prisma.endpoint.create({
-        data: {
-          ...result.data,
-          userId: request.userId,
-        },
+      // Cota por usuário resistente a criações concorrentes: o lock consultivo transacional serializa as criações do
+      // MESMO usuário (outros usuários não esperam), então contar e criar não têm janela de corrida.
+      const endpoint = await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${request.userId}, 0))`
+
+        const active = await tx.endpoint.count({ where: { userId: request.userId, isActive: true } })
+
+        if (active >= LIMITS.maxActiveMonitorsPerUser) {
+          throw new QuotaExceededError()
+        }
+
+        return tx.endpoint.create({
+          data: {
+            ...result.data,
+            userId: request.userId,
+          },
+        })
       })
 
       await addEndpointJob(endpoint)
 
       return sendSuccess(reply, endpoint, 201)
     } catch (err) {
+      if (err instanceof QuotaExceededError) {
+        return sendError(reply, `Monitor limit reached (${LIMITS.maxActiveMonitorsPerUser} active monitors per account).`, 403)
+      }
+
       fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
     }

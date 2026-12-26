@@ -11,7 +11,7 @@ import zlib from 'node:zlib'
 import { createCaresResolver, createOutboundHttp, OutboundHttpError, type OutboundErrorCode } from '../src/security/outboundHttp'
 import { loopbackDialer, startFixture, testAddressPolicy, waitUntil, type Fixture } from './helpers/publicDestinations'
 
-type Zone = Record<string, { a?: string[]; aaaa?: string[]; nxdomain?: boolean }>
+type Zone = Record<string, { a?: string[]; aaaa?: string[]; nxdomain?: boolean; servfail?: ('a' | 'aaaa')[] }>
 
 const sockets: dgram.Socket[] = []
 const fixtures: Fixture[] = []
@@ -55,7 +55,9 @@ const startDns = async (zone: Zone, options: { silent?: boolean } = {}) => {
     const header = Buffer.alloc(12)
 
     header.writeUInt16BE(message.readUInt16BE(0), 0)
-    header.writeUInt16BE(0x8180 | (entry && !entry.nxdomain ? 0 : 3), 2)
+    const failing = entry?.servfail?.includes(type === 1 ? 'a' : 'aaaa')
+
+    header.writeUInt16BE(0x8180 | (failing ? 2 : entry && !entry.nxdomain ? 0 : 3), 2)
     header.writeUInt16BE(1, 4)
     header.writeUInt16BE(records.length, 6)
 
@@ -145,6 +147,21 @@ describe('production DNS resolver (c-ares) against a fake DNS server', () => {
     }
 
     assert.equal(fx.connections, 0)
+  })
+
+  it('14. partially failed answers are inconclusive and fail closed: A ok + AAAA SERVFAIL, and the reverse; NODATA for one family is fine', async () => {
+    const dnsServer = await startDns({
+      'v6broken.example.com': { a: ['127.0.0.1'], servfail: ['aaaa'] },
+      'v4broken.example.com': { aaaa: ['2606:4700:4700::1111'], servfail: ['a'] },
+      'v4only.example.com': { a: ['127.0.0.1'] },
+    })
+    const fx = await serve((req, res) => (res.writeHead(200), res.end('ok')))
+    const client = createOutboundHttp({ resolver: createCaresResolver({ servers: [dnsServer.server], timeoutMs: 500, tries: 1 }), addressPolicy: testAddressPolicy })
+
+    assert.equal(await codeOf(client.request({ url: `http://v6broken.example.com:${fx.port}/` })), 'DNS_FAILED')
+    assert.equal(await codeOf(client.request({ url: `http://v4broken.example.com:${fx.port}/` })), 'DNS_FAILED')
+    assert.equal((await client.request({ url: `http://v4only.example.com:${fx.port}/` })).status, 200)
+    assert.equal(fx.hits.length, 1)
   })
 
   it('a silent DNS server is cut by the total deadline and cancels the pending queries', async () => {

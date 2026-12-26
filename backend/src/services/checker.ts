@@ -1,4 +1,5 @@
 import { performance } from 'perf_hooks'
+import { LIMITS } from '../security/limits'
 import { OutboundHttpError, outboundHttp, type OutboundErrorCode } from '../security/outboundHttp'
 
 export interface CheckerResult {
@@ -143,6 +144,7 @@ const errorMessageFor = (code: OutboundErrorCode, timeout: number): string => {
 
 export const runHealthCheck = async (options: CheckerOptions): Promise<CheckerResult> => {
   const start = performance.now()
+  let effectiveTimeout = options.timeout
 
   try {
     const method = String(options.method ?? 'GET').toUpperCase()
@@ -154,6 +156,8 @@ export const runHealthCheck = async (options: CheckerOptions): Promise<CheckerRe
     }
 
     const hasTimeout = typeof options.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout > 0
+    // Teto de execução independente da API: monitores antigos com timeout enorme não ocupam o worker por mais que isso.
+    effectiveTimeout = hasTimeout ? Math.min(options.timeout, LIMITS.maxTimeoutMs) : effectiveTimeout
 
     // `expectedBodyContains` e o `responseBody` guardado dependem do início do corpo, então o corpo é sempre lido, mas
     // dentro dos limites do conector; ao passar deles a leitura é cortada (truncate) em vez de reprovar o check, para
@@ -163,7 +167,7 @@ export const runHealthCheck = async (options: CheckerOptions): Promise<CheckerRe
       method,
       headers,
       body,
-      limits: hasTimeout ? { deadlineMs: options.timeout } : undefined,
+      limits: hasTimeout ? { deadlineMs: effectiveTimeout } : undefined,
       onBodyLimit: 'truncate',
     })
     const latency = performance.now() - start
@@ -174,7 +178,7 @@ export const runHealthCheck = async (options: CheckerOptions): Promise<CheckerRe
     if (isUp && options.expectedBodyContains) {
       if (!responseBody || !responseBody.includes(options.expectedBodyContains)) {
         isUp = false
-        errorMessage = `Body da resposta não contém: "${options.expectedBodyContains}"`
+        errorMessage = `Body da resposta não contém: "${options.expectedBodyContains}"${response.truncated ? ' (resposta truncada no limite de leitura)' : ''}`
       }
     }
 
@@ -184,7 +188,7 @@ export const runHealthCheck = async (options: CheckerOptions): Promise<CheckerRe
     let errorMessage = 'Erro interno ao realizar check'
 
     if (error instanceof OutboundHttpError) {
-      errorMessage = errorMessageFor(error.code, options.timeout)
+      errorMessage = errorMessageFor(error.code, effectiveTimeout)
     } else if (error instanceof InvalidCheckConfiguration) {
       errorMessage = errorMessageFor('INVALID_REQUEST', options.timeout)
     }

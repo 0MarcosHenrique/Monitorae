@@ -16,16 +16,7 @@ export const scheduleHealthChecks = async () => {
 
 export const addEndpointJob = async (endpoint: Endpoint) => {
   const jobId = `health-check-${endpoint.id}`
-  const jobData: HealthCheckJob = {
-    endpointId: endpoint.id,
-    url: endpoint.url,
-    method: endpoint.method,
-    headers: endpoint.headers ? JSON.parse(JSON.stringify(endpoint.headers)) : undefined,
-    body: endpoint.body ? JSON.parse(JSON.stringify(endpoint.body)) : undefined,
-    expectedStatus: endpoint.expectedStatus,
-    timeout: endpoint.timeout,
-    expectedBodyContains: endpoint.expectedBodyContains || undefined,
-  }
+  const jobData: HealthCheckJob = { endpointId: endpoint.id }
 
   await removeEndpointJob(endpoint.id)
 

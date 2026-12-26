@@ -1,7 +1,8 @@
-import axios from 'axios'
 import nodemailer from 'nodemailer'
 import { prisma } from '../lib/prisma'
-import { logSafeError } from '../lib/safeLog'
+import { logSafeError, WebhookConfigError, WebhookResponseError } from '../lib/safeLog'
+import { outboundHttp } from '../security/outboundHttp'
+import { sanitizeAlertText } from './alertMessages'
 
 type AlertType = 'DOWN' | 'UP_AGAIN' | 'HIGH_LATENCY' | 'SSL_EXPIRING'
 type AlertChannel = 'EMAIL' | 'DISCORD' | 'TELEGRAM'
@@ -23,6 +24,49 @@ const getConfiguredChannels = (): AlertChannel[] => {
     )
 }
 
+/**
+ * Webhooks (Discord e Telegram): política restritiva por canal e tráfego sempre pelo conector protegido (DNS e IP
+ * validados, sem proxies nem variáveis de ambiente, sem seguir redirects, prazo total e limite de resposta). O destino
+ * vem só da configuração do operador; a mensagem do usuário só entra no CORPO do POST, nunca na URL nem em headers.
+ *
+ *  - Discord: https, host discord.com/discordapp.com (e canary/ptb), caminho /api[/vN]/webhooks/<id>/<token>.
+ *  - Telegram: host fixo api.telegram.org; o token e o chat id são validados por formato antes de montar a URL.
+ *  - Qualquer destino fora disso é recusado sem conexão (WebhookConfigError, sem repetir o valor).
+ */
+const DISCORD_HOSTS = new Set(['discord.com', 'discordapp.com', 'canary.discord.com', 'ptb.discord.com'])
+const DISCORD_PATH = /^\/api(\/v\d+)?\/webhooks\/\d{5,25}\/[A-Za-z0-9._-]{20,200}$/
+const TELEGRAM_TOKEN = /^\d{3,20}:[A-Za-z0-9_-]{20,100}$/
+const TELEGRAM_CHAT = /^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,63})$/
+const ALERT_LIMITS = { deadlineMs: 10_000, connectTimeoutMs: 5_000, maxRedirects: 0, maxResponseBytes: 64 * 1024, maxDecodedBytes: 64 * 1024 } as const
+
+const postJson = async (url: string, payload: unknown) => {
+  const response = await outboundHttp.request({
+    url,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    followRedirects: false,
+    limits: ALERT_LIMITS,
+    onBodyLimit: 'truncate',
+  })
+
+  if (response.status < 200 || response.status >= 300) {
+    throw new WebhookResponseError(response.status)
+  }
+}
+
+export const resolveDiscordWebhook = (raw: string): string | null => {
+  try {
+    const url = new URL(raw)
+
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash) return null
+
+    return DISCORD_HOSTS.has(url.hostname) && DISCORD_PATH.test(url.pathname) ? url.href : null
+  } catch {
+    return null
+  }
+}
+
 const sendDiscordAlert = async (message: string) => {
   const webhookUrl = process.env.DISCORD_WEBHOOK_URL
 
@@ -30,9 +74,14 @@ const sendDiscordAlert = async (message: string) => {
     return false
   }
 
-  await axios.post(webhookUrl, {
-    content: message,
-  })
+  const target = resolveDiscordWebhook(webhookUrl)
+
+  if (!target) {
+    throw new WebhookConfigError()
+  }
+
+  // allowed_mentions vazio: o nome de um monitor (texto do usuário) não pode disparar @everyone/@here nem menções.
+  await postJson(target, { content: sanitizeAlertText(message, 1900), allowed_mentions: { parse: [] } })
 
   return true
 }
@@ -45,10 +94,11 @@ const sendTelegramAlert = async (message: string) => {
     return false
   }
 
-  await axios.post(`https://api.telegram.org/bot${token}/sendMessage`, {
-    chat_id: chatId,
-    text: message,
-  })
+  if (!TELEGRAM_TOKEN.test(token) || !TELEGRAM_CHAT.test(chatId)) {
+    throw new WebhookConfigError()
+  }
+
+  await postJson(`https://api.telegram.org/bot${token}/sendMessage`, { chat_id: chatId, text: sanitizeAlertText(message, 4000) })
 
   return true
 }
@@ -79,7 +129,7 @@ const sendEmailAlert = async (message: string) => {
     from,
     to,
     subject: 'Monitorae alert',
-    text: message,
+    text: sanitizeAlertText(message),
   })
 
   return true

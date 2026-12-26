@@ -123,7 +123,7 @@ describe('18. check executed by the BullMQ worker', { skip }, () => {
   const runJob = async (endpointId: string, data: Record<string, unknown>) => {
     const { healthCheckQueue } = await import('../src/workers/healthCheckQueue')
 
-    await healthCheckQueue.add('check', { endpointId, method: 'GET', expectedStatus: [200], timeout: 3000, ...data } as never)
+    await healthCheckQueue.add('check', { endpointId, ...data } as never)
   }
   const resultFor = async (endpointId: string) => {
     await waitUntilAsync(async () => (await t.prisma.healthCheck.count({ where: { endpointId } })) > 0, 15_000)
@@ -147,9 +147,9 @@ describe('18. check executed by the BullMQ worker', { skip }, () => {
 
     await healthCheckQueue.obliterate({ force: true })
 
-    const { healthCheckWorker } = await import('../src/workers/healthCheckProcessor')
+    const { healthCheckWorker, closeHealthCheckWorker } = await import('../src/workers/healthCheckProcessor')
 
-    workerState.close = async () => void (await healthCheckWorker.close())
+    workerState.close = closeHealthCheckWorker
     await healthCheckWorker.waitUntilReady()
   })
 
@@ -160,7 +160,7 @@ describe('18. check executed by the BullMQ worker', { skip }, () => {
     const { userId } = await t.register()
     const endpoint = await createEndpoint(userId, { url: `http://public.example.com:${fx.port}/w` })
 
-    await runJob(endpoint.id, { url: endpoint.url })
+    await runJob(endpoint.id, {})
 
     const stored = await resultFor(endpoint.id)
 
@@ -172,9 +172,9 @@ describe('18. check executed by the BullMQ worker', { skip }, () => {
     const internal = await serve((req, res) => (res.writeHead(200), res.end('internal')))
     const { userId } = await t.register()
     const url = `http://127.0.0.1:${internal.port}/admin?token=${SECRET}`
-    const endpoint = await createEndpoint(userId, { url })
+    const endpoint = await createEndpoint(userId, { url, headers: { Authorization: `Bearer ${SECRET}` } })
 
-    await runJob(endpoint.id, { url, headers: { Authorization: `Bearer ${SECRET}` } })
+    await runJob(endpoint.id, {})
 
     const stored = await resultFor(endpoint.id)
 
@@ -193,8 +193,8 @@ describe('18. check executed by the BullMQ worker', { skip }, () => {
     const good = await createEndpoint(userId, { url: `http://public.example.com:${origin.port}/old` })
     const bad = await createEndpoint(userId, { url: `http://public.example.com:${origin.port}/evil` })
 
-    await runJob(good.id, { url: good.url })
-    await runJob(bad.id, { url: bad.url })
+    await runJob(good.id, {})
+    await runJob(bad.id, {})
 
     assert.deepEqual([(await resultFor(good.id)).isUp, (await resultFor(bad.id)).errorMessage], [true, 'Destino não permitido pela política de segurança'])
     assert.equal(internal.connections, 0)

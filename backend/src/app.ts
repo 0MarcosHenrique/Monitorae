@@ -8,6 +8,7 @@ import { registerCors } from './plugins/cors'
 import { registerSecurity } from './plugins/security'
 import { authRoutes } from './routes/auth'
 import { endpointRoutes } from './routes/endpoints'
+import { createManualCheckLimiter } from './services/manualCheckLimiter'
 import { createSessionStore, withSessionScripts } from './services/session'
 
 type BuildAppOptions = {
@@ -43,9 +44,14 @@ export const buildApp = async ({ logger = true }: BuildAppOptions = {}) => {
   const requireAuth = createRequireAuth(authDeps)
   const requireAuthNoContext = createRequireAuth({ ...authDeps, requireContext: false })
 
+  // Limite de checks manuais: cliente próprio, sem fila offline e com timeouts curtos (falha fechada).
+  const limiterRedis = createRedisClient('rate-limit', { enableOfflineQueue: false, maxRetriesPerRequest: 1, connectTimeout: 2000, commandTimeout: 2000 })
+  const manualCheckLimiter = createManualCheckLimiter(limiterRedis)
+
   server.decorateRequest('userId', '')
   server.addHook('onClose', async () => {
     sessionRedis.disconnect()
+    limiterRedis.disconnect()
   })
 
   await registerCors(server, config.corsOrigins)
@@ -58,7 +64,7 @@ export const buildApp = async ({ logger = true }: BuildAppOptions = {}) => {
   }))
 
   await server.register(authRoutes, { prefix: '/api/auth', sessions, requireAuth: requireAuthNoContext, prisma })
-  await server.register(endpointRoutes, { prefix: '/api/endpoints', requireAuth })
+  await server.register(endpointRoutes, { prefix: '/api/endpoints', requireAuth, manualCheckLimiter })
 
   return server
 }
