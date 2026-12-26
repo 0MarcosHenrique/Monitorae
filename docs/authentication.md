@@ -78,9 +78,21 @@ body. So an old response can undo a newer login. The server therefore distinguis
 Explicit transitions are serialised in the frontend (`runAuthTransition`, `frontend/src/lib/api.ts`):
 - With **Web Locks** (`navigator.locks`, lock `monitorae-auth-transition`) login, register and logout of all tabs of the profile run
   one at a time, and the lock is held until the HTTP response has been read **and** the local state/epoch updated. The response (and its
-  `Set-Cookie`) of a transition can therefore not arrive after another transition started. The request aborts after 15 s (the lock is
-  then released and `/me` is revalidated); waiting for another tab's lock longer than 30 s gives "Another authentication change is in progress"
-  and sends nothing.
+  `Set-Cookie`) of a transition can therefore not arrive after another transition started.
+- **Time budget inside the lock (01B.11):** the task (CSRF fetch + request + reading the body) shares ONE `AbortSignal` of 15 s; the
+  revalidation `GET /me` that follows a failure is bounded by 5 s; every `GET /me` also has its own 8 s timeout. So the lock is held for
+  at most ~20 s and no network call inside it can stay pending. Waiting for another tab's lock longer than 30 s gives "Another
+  authentication change is in progress" and sends nothing. The lock is released on success, error, timeout and cancellation.
+- **Aborting does not cancel the server.** An aborted login/register/logout may already have been (or may still be) executed; its
+  response is discarded by the browser (a `Set-Cookie` that arrived with the headers before the abort is real, one that did not is never
+  applied). The outcome is *indeterminate*: nothing is repeated automatically and the identity is revalidated from `/me`. A late
+  operation only acts on the cookie it was sent with, so it cannot revoke a later session (it can leave an unreachable orphan session
+  until its TTL). Observed in a real browser: `tests/browser/auth-races.browser.test.ts`.
+- **409 `Session replacement conflict`:** after an aborted login whose server side did complete, the browser may still hold the replaced
+  cookie and the Redis marker rejects another replacement from it until the marker expires (at most ~2 minutes; not a fixed wait). The UI
+  says "A previous sign-in may still be completing. Please wait up to about two minutes before trying again." It never retries, logs out
+  or clears cookies by itself, and the Redis concurrency control is not bypassed. A safer automatic recovery was considered (an idempotent
+  logout to clear the dead cookie) and left out on purpose: it is a cookie write outside the user's intent.
 - **Without Web Locks** the client serialises only inside one tab and **does not claim cross-tab ordering**: a late logout/login
   response from another tab may still replace the cookie (a late logout leaves the browser signed out; a late older login leaves the
   *older* session in the cookie). The system stays fail-closed - `/me` is the truth, a tab whose identity differs is refused by

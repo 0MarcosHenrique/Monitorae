@@ -80,4 +80,16 @@ describe('frontend does not handle credentials in JavaScript', () => {
       assert.doesNotMatch(text, /\/api\/auth\/(login|register|logout)/, rel)
     }
   })
+
+  it('session replacement conflict (409) shows a specific wait message and never retries, logs out or clears cookies by itself (01B.11)', () => {
+    const panel = files.find((f) => f.rel === 'components/AuthPanel.tsx')?.text ?? ''
+    const branch = panel.slice(panel.indexOf("response.status === 409"), panel.indexOf("response.status === 503"))
+
+    assert.match(branch, /Session replacement conflict/)
+    assert.match(branch, /setMessage\(SESSION_CONFLICT_MESSAGE\)/)
+    assert.doesNotMatch(branch, /apiFetch|runAuthTransition|logout|setTimeout|document\.cookie/)
+    assert.match(panel, /may still be completing[^']*about two minutes/)
+    assert.doesNotMatch(panel, /exactly|120 ?s|120 seconds/i)
+    assert.equal((panel.match(/runAuthTransition\(/g) ?? []).length, 2, 'only the two explicit transitions (sign-in/register and logout)')
+  })
 })

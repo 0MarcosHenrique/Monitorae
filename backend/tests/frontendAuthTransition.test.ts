@@ -52,7 +52,7 @@ const gate = (): Gate => {
 }
 
 /** "Servidor" de teste: registra a ordem real de chegada e permite reter a resposta. */
-const makeTab = (opts: { locks?: FakeLocks | null; log: string[]; hold?: (label: string) => Gate | undefined; name: string; transitionTimeoutMs?: number; lockAcquireTimeoutMs?: number; me?: () => Response | Error }) => {
+const makeTab = (opts: { locks?: FakeLocks | null; log: string[]; hold?: (label: string) => Gate | undefined; name: string; transitionTimeoutMs?: number; revalidateTimeoutMs?: number; identityTimeoutMs?: number; lockAcquireTimeoutMs?: number; me?: () => Response | Error; holdCsrf?: Gate; holdMe?: Gate; failLogin?: Error }) => {
   const events: string[] = []
   const target = { dispatchEvent: (event: Event) => (events.push(event.type), true) }
   let counter = 0
@@ -64,20 +64,34 @@ const makeTab = (opts: { locks?: FakeLocks | null; log: string[]; hold?: (label:
     createChannel: () => null,
     locks: opts.locks ?? null,
     transitionTimeoutMs: opts.transitionTimeoutMs,
+    revalidateTimeoutMs: opts.revalidateTimeoutMs,
+    identityTimeoutMs: opts.identityTimeoutMs,
     lockAcquireTimeoutMs: opts.lockAcquireTimeoutMs,
     fetchImpl: async (url, init) => {
       const path = url.replace('http://api.test', '')
-      if (path === '/api/auth/csrf') return json(200, { success: true, data: { csrfToken: 'csrf' }, error: null })
+      const abortable = () => {
+        if (!init?.signal) return []
+        const p = new Promise<never>((_, reject) => init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))))
+        p.catch(() => undefined)
+        return [p]
+      }
+      if (path === '/api/auth/csrf') {
+        if (opts.holdCsrf) await Promise.race([opts.holdCsrf.promise, ...abortable()])
+        return json(200, { success: true, data: { csrfToken: 'csrf' }, error: null })
+      }
       if (path === '/api/auth/me') {
         opts.log.push(`${opts.name}:me`)
+        if (opts.holdMe) await Promise.race([opts.holdMe.promise, ...abortable()])
         const me = opts.me?.() ?? json(401, { success: false, data: null, error: 'Unauthorized' })
         if (me instanceof Error) throw me
         return me
       }
       const label = `${opts.name}:${path.split('/').pop()}`
       opts.log.push(`${label}:start`)
+      if (opts.failLogin && label.endsWith(':login')) throw opts.failLogin
       const held = opts.hold?.(label)
       const aborted = new Promise<never>((_, reject) => init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))))
+      aborted.catch(() => undefined)
       if (held) await Promise.race([held.promise, aborted])
       opts.log.push(`${label}:response`)
       return json(200, { success: true, data: { user: { id: opts.name, email: `${opts.name}@x.test` }, contextId: `ctx-${opts.name}` }, error: null })
@@ -202,6 +216,106 @@ describe('auth transitions with Web Locks: whole request + local state update ru
       (e: unknown) => api.isStaleSessionError(e),
     )
     assert.equal(sent, 1, 'no automatic repeat')
+  })
+})
+
+describe('01B.11: nothing inside the lock can stay pending (one time budget)', () => {
+  it('a hung /csrf is cancelled by the transition signal; the lock is released and another tab can sign in', async () => {
+    const locks = new FakeLocks()
+    const log: string[] = []
+    const tab1 = makeTab({ name: 'tab1', locks, log, transitionTimeoutMs: 80, revalidateTimeoutMs: 80, holdCsrf: gate() })
+    const tab2 = makeTab({ name: 'tab2', locks, log })
+
+    const started = Date.now()
+    const stuck = tab1.transition('login')
+    stuck.catch(() => undefined)
+    await sleep(10)
+    const next = tab2.transition('login')
+
+    await assert.rejects(stuck, (e: unknown) => (e as Error).name === 'AbortError')
+    await next
+
+    assert.ok(Date.now() - started < 1_000)
+    assert.deepEqual(log.filter((l) => l === 'tab1:login:start'), [], 'the login request was never sent: the CSRF fetch was cancelled first')
+    assert.equal(tab2.client.getContextId(), 'ctx-tab2')
+  })
+
+  it('a hung /me during revalidation is bounded; the lock is released within transition + revalidation budgets', async () => {
+    const locks = new FakeLocks()
+    const log: string[] = []
+    const never = gate()
+    const tab1 = makeTab({ name: 'tab1', locks, log, transitionTimeoutMs: 80, revalidateTimeoutMs: 100, identityTimeoutMs: 10_000, holdMe: never, hold: (label) => (label === 'tab1:login' ? never : undefined) })
+    const tab2 = makeTab({ name: 'tab2', locks, log })
+
+    const started = Date.now()
+    const stuck = tab1.transition('login')
+    stuck.catch(() => undefined)
+    await sleep(10)
+    const next = tab2.transition('login')
+    await assert.rejects(stuck, (e: unknown) => (e as Error).name === 'AbortError')
+    await next
+    const elapsed = Date.now() - started
+
+    assert.ok(elapsed >= 150, `waited for both budgets (${elapsed} ms)`)
+    assert.ok(elapsed < 1_000, `released after the budgets, not indefinitely (${elapsed} ms)`)
+    assert.ok(tab1.events.includes('monitorae:auth-resync'), 'the panel is still asked to resync (outside the critical path)')
+    assert.equal(tab2.client.getContextId(), 'ctx-tab2')
+    never.open()
+  })
+
+  it('GET /me always has its own timeout (shared single-flight never stays pending)', async () => {
+    const log: string[] = []
+    const tab = makeTab({ name: 'tab1', log, identityTimeoutMs: 60, holdMe: gate() })
+
+    await assert.rejects(tab.client.ensureIdentity(), (e: unknown) => (e as Error).name === 'AbortError')
+    assert.equal(tab.client.getIdentityState(), 'unresolved', 'state untouched on failure')
+  })
+
+  it('a network failure sends the login ONCE (no automatic repeat) and only revalidates identity', async () => {
+    const locks = new FakeLocks()
+    const log: string[] = []
+    const tab = makeTab({ name: 'tab1', locks, log, failLogin: new TypeError('Failed to fetch') })
+
+    await assert.rejects(tab.transition('login'), TypeError)
+
+    assert.equal(log.filter((l) => l === 'tab1:login:start').length, 1)
+    assert.equal(log.filter((l) => l === 'tab1:me').length, 1)
+    assert.equal(tab.client.getContextId(), null, 'no identity was invented')
+  })
+
+  it('an abort is NOT treated as a server-side cancel: nothing is assumed, the state comes from /me and nothing is resent', async () => {
+    const locks = new FakeLocks()
+    const log: string[] = []
+    const never = gate()
+    // O "servidor" registra a execução (:start) mesmo com a resposta nunca chegando; o cliente aborta aos 60 ms.
+    const tab = makeTab({ name: 'tab1', locks, log, transitionTimeoutMs: 60, revalidateTimeoutMs: 100, hold: (label) => (label === 'tab1:login' ? never : undefined), me: () => json(401, { success: false, data: null, error: 'Unauthorized' }) })
+
+    await assert.rejects(tab.transition('login'), (e: unknown) => (e as Error).name === 'AbortError')
+
+    assert.equal(log.filter((l) => l === 'tab1:login:start').length, 1, 'sent once')
+    assert.equal(log.filter((l) => l === 'tab1:login:applied').length, 0, 'the aborted response is never applied')
+    assert.equal(log.filter((l) => l === 'tab1:me').length, 1, 'identity revalidated once')
+    assert.equal(tab.client.getContextId(), null, 'the client did not assume a session was created or cancelled')
+    assert.equal(tab.client.getIdentityState(), 'resolved')
+    never.open()
+  })
+
+  it('success, failure and timeout all release the lock (the next transition always runs)', async () => {
+    const locks = new FakeLocks()
+    const log: string[] = []
+    const never = gate()
+    const t1 = makeTab({ name: 't1', locks, log, transitionTimeoutMs: 50, revalidateTimeoutMs: 50, hold: (l) => (l === 't1:logout' ? never : undefined) })
+    const t2 = makeTab({ name: 't2', locks, log, failLogin: new TypeError('boom') })
+    const t3 = makeTab({ name: 't3', locks, log })
+
+    await t3.transition('login')
+    await assert.rejects(t2.transition('login'), TypeError)
+    await assert.rejects(t1.transition('logout'), (e: unknown) => (e as Error).name === 'AbortError')
+    await assert.rejects(t1.client.runAuthTransition(async () => { throw new Error('task exploded') }), /task exploded/)
+    await t3.transition('login')
+
+    assert.equal(t3.client.getContextId(), 'ctx-t3')
+    never.open()
   })
 })
 

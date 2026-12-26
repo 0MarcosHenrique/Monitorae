@@ -44,10 +44,11 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const sha = (value: string) => createHash('sha256').update(value).digest('hex')
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-type Hold = { mode: 'request' | 'response'; match: (method: string, url: string) => boolean; gate: Promise<void> }
+type Hold = { mode: 'request' | 'response' | 'body'; match: (method: string, url: string) => boolean; gate: Promise<void> }
 
 const startProxy = async (backendPort: number) => {
   const holds: Hold[] = []
+  const seen: string[] = []
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (c) => chunks.push(c))
@@ -55,6 +56,7 @@ const startProxy = async (backendPort: number) => {
       const body = Buffer.concat(chunks)
       const method = req.method ?? 'GET'
       const url = req.url ?? '/'
+      seen.push(`${method} ${url.split('?')[0]}`)
       const hold = holds.find((h) => h.match(method, url))
       if (hold) holds.splice(holds.indexOf(hold), 1) // uso único
       const forward = () => {
@@ -66,7 +68,11 @@ const startProxy = async (backendPort: number) => {
               res.writeHead(upRes.statusCode ?? 500, { ...upRes.headers, connection: 'close' })
               res.end(Buffer.concat(out))
             }
-            if (hold?.mode === 'response') void hold.gate.then(deliver)
+            if (hold?.mode === 'body') {
+              res.writeHead(upRes.statusCode ?? 500, { ...upRes.headers, connection: 'close' })
+              res.flushHeaders()
+              void hold.gate.then(() => res.end(Buffer.concat(out)))
+            } else if (hold?.mode === 'response') void hold.gate.then(deliver)
             else deliver()
           })
         })
@@ -80,6 +86,8 @@ const startProxy = async (backendPort: number) => {
   await new Promise<void>((resolve) => server.listen(PROXY_PORT, '127.0.0.1', () => resolve()))
 
   return {
+    /** Requisições recebidas pelo proxy (método + caminho), na ordem. */
+    seen,
     /** Retém a próxima requisição (ou resposta) que casar; devolve a função que a libera. */
     hold: (mode: Hold['mode'], match: Hold['match']) => {
       let release!: () => void
@@ -173,6 +181,8 @@ const liveSessionCount = async () => (await admin.keys('monitorae:session:*')).l
 const newContext = async (opts: { withLocks: boolean }) => {
   await admin.flushdb()
   const ctx = await browser.newContext()
+  // tsx/esbuild envolve funções nomeadas com __name(); as funções passadas a page.evaluate rodam no navegador, que não o tem.
+  await ctx.addInitScript('window.__name = (f) => f')
   if (!opts.withLocks) {
     // Navegador "sem Web Locks": remove navigator.locks antes de qualquer script da página.
     await ctx.addInitScript(() => {
@@ -428,6 +438,168 @@ describe('real browser: auth races (real api.ts client, real backend, disposable
     })
     assert.deepEqual(attempt, { err: 'StaleSessionError' }, 'a mutation started under another identity is cancelled, not replayed')
     assert.equal(await prisma.endpoint.count(), before)
+    await ctx.close()
+  })
+})
+
+// ------------------------------------------------------------------ 01B.11: orçamento de tempo, abort e recuperação
+/** Cliente REAL com orçamentos curtos (a página usa o mesmo código; só os tempos mudam) em window.short. */
+const useShortClient = (page: any, budgets: { transition: number; revalidate: number; acquire: number; identity?: number }) =>
+  page.evaluate((b: any) => {
+    const w = window as any
+    w.short = w.MonitoraeApi.createApiClient({
+      baseUrl: b.api,
+      fetchImpl: (input: string, init?: RequestInit) => fetch(input, init),
+      events: window,
+      createChannel: () => null,
+      removeLegacyToken: () => undefined,
+      randomId: () => Math.random().toString(36).slice(2),
+      locks: navigator.locks,
+      transitionTimeoutMs: b.transition,
+      revalidateTimeoutMs: b.revalidate,
+      lockAcquireTimeoutMs: b.acquire,
+      identityTimeoutMs: b.identity ?? 8000,
+    })
+  }, { ...budgets, api: API })
+const shortLoginBody = (email: string) => `a.__short.runAuthTransition(async (signal)=>{ const r = await a.__short.apiFetch('/api/auth/login',{method:'POST',body:JSON.stringify({email:'${email}',password:'${PASSWORD}'}),signal}); const b = await r.json(); if (r.ok) a.__short.markAuthChanged(b.data.contextId,{user:b.data.user}); return {status:r.status} })`
+const startShort = (page: any, name: string, expression: string) =>
+  page.evaluate(({ name, expression }: any) => {
+    const a = { __short: (window as any).short }
+    ;(window as any)[name + '_t0'] = Date.now()
+    ;(window as any)[name] = new Function('a', `return (async()=>{ try { const v = await ${expression}; return { ...v, ms: Date.now() - window.${name}_t0 } } catch(e){ return {err:e.name, ms: Date.now() - window.${name}_t0} } })()`)(a)
+  }, { name, expression })
+const isCsrf = (m: string, u: string) => m === 'GET' && u.startsWith('/api/auth/csrf')
+const isMe = (m: string, u: string) => m === 'GET' && u.startsWith('/api/auth/me')
+
+describe('01B.11 real browser: time budget inside the lock, abort semantics and 409 recovery', { skip }, () => {
+  it('a hung /csrf does not hold the lock: the transition aborts within its budget and another tab signs in', async () => {
+    const ctx = await newContext({ withLocks: true })
+    const tab1 = await openTab(ctx)
+    const tab2 = await openTab(ctx)
+    await useShortClient(tab1, { transition: 1200, revalidate: 800, acquire: 10_000 })
+    await useShortClient(tab2, { transition: 1200, revalidate: 800, acquire: 10_000 })
+    const release = proxy.hold('response', isCsrf)
+    const loginsBefore = proxy.seen.filter((l) => l === 'POST /api/auth/login').length
+
+    await startShort(tab1, 'a', shortLoginBody(alice.email))
+    await sleep(100)
+    await startShort(tab2, 'b', shortLoginBody(bob.email))
+    await sleep(3500)
+
+    const a = await result(tab1, 'a')
+    const b = await result(tab2, 'b')
+    assert.equal(a.err, 'AbortError', 'tab 1 was cancelled by its own budget')
+    assert.ok(a.ms < 3000, `tab 1 finished inside its budget (${a.ms} ms)`)
+    assert.equal(b.status, 200, 'tab 2 got the lock after the timeout')
+    assert.equal(await userOfCookie(ctx), 'bob')
+    assert.deepEqual(await me(tab2), { status: 200, user: 'bob' })
+    assert.equal(proxy.seen.filter((l) => l === 'POST /api/auth/login').length - loginsBefore, 1, 'tab 1 never sent its login (cancelled at the CSRF step)')
+    release()
+    await ctx.close()
+  })
+
+  it('a hung /me during the revalidation does not hold the lock beyond transition + revalidation budgets', async () => {
+    const ctx = await newContext({ withLocks: true })
+    const tab1 = await openTab(ctx)
+    const tab2 = await openTab(ctx)
+    await useShortClient(tab1, { transition: 1000, revalidate: 700, acquire: 10_000 })
+    await useShortClient(tab2, { transition: 1000, revalidate: 700, acquire: 10_000 })
+    const releaseLogin = proxy.hold('response', isLogin)
+    const releaseMe = proxy.hold('response', isMe)
+
+    await startShort(tab1, 'a', shortLoginBody(alice.email))
+    await sleep(200)
+    await startShort(tab2, 'b', shortLoginBody(bob.email))
+    await sleep(4500)
+
+    const a = await result(tab1, 'a')
+    const b = await result(tab2, 'b')
+    assert.equal(a.err, 'AbortError')
+    assert.ok(a.ms >= 1000 && a.ms < 2600, `lock held for transition + revalidation only (${a.ms} ms)`)
+    assert.equal(b.status, 200)
+    assert.equal(await userOfCookie(ctx), 'bob')
+    assert.deepEqual(await me(tab2), { status: 200, user: 'bob' })
+    releaseLogin()
+    releaseMe()
+    await sleep(300)
+    assert.equal(await userOfCookie(ctx), 'bob', 'late responses of the aborted operations did not change the cookie')
+    await ctx.close()
+  })
+
+  it('abort is not a server cancel: the aborted login still executed, nothing was resent, /me tells the truth, and the retry hits the 409 instead of being repeated', async () => {
+    const ctx = await newContext({ withLocks: true })
+    const tab = await openTab(ctx)
+    await login(tab, alice.email) // cookie anterior P
+    await useShortClient(tab, { transition: 800, revalidate: 800, acquire: 5000 })
+    const logins = () => proxy.seen.filter((l) => l === 'POST /api/auth/login').length
+    const before = logins()
+    const release = proxy.hold('response', isLogin)
+
+    await startShort(tab, 'a', shortLoginBody(alice.email))
+    await sleep(2500)
+
+    assert.equal((await result(tab, 'a')).err, 'AbortError')
+    assert.equal(logins() - before, 1, 'sent once, never repeated automatically')
+    assert.equal(await liveSessionCount(), 1, 'the server executed the aborted login (P replaced by an unreachable session)')
+    assert.equal(await userOfCookie(ctx), 'dead', 'the browser still holds the old, now invalid cookie')
+    assert.deepEqual(await me(tab), { status: 401, user: null }, 'the identity is read from /me, never assumed')
+    release()
+    await sleep(300)
+    assert.equal(await userOfCookie(ctx), 'dead', 'the aborted response never reaches the cookie jar')
+
+    // O usuário tenta de novo com o cookie inválido: o controle de concorrência do Redis responde 409 (não é contornado).
+    const retry = await login(tab, alice.email)
+    assert.deepEqual(retry, { status: 409 })
+    assert.equal(logins() - before, 2, 'exactly the user retry, nothing automatic')
+    assert.equal(await userOfCookie(ctx), 'dead', 'no automatic logout or cookie clearing')
+    await ctx.close()
+  })
+
+  it('network failure (connection reset) sends the login once and leaves identity to /me', async () => {
+    const ctx = await newContext({ withLocks: true })
+    const tab = await openTab(ctx)
+    await useShortClient(tab, { transition: 3000, revalidate: 1000, acquire: 5000 })
+    const before = proxy.seen.filter((l) => l === 'POST /api/auth/login').length
+
+    // Aponta o cliente para uma porta fechada: a requisição falha na rede (sem nenhum repeat).
+    const outcome = await tab.evaluate(async () => {
+      const a = (window as any).MonitoraeApi.createApiClient({
+        baseUrl: 'http://localhost:1',
+        fetchImpl: (input: string, init?: RequestInit) => fetch(input, init),
+        events: window, createChannel: () => null, removeLegacyToken: () => undefined, randomId: () => 'x', locks: navigator.locks,
+        transitionTimeoutMs: 3000, revalidateTimeoutMs: 800, lockAcquireTimeoutMs: 5000, identityTimeoutMs: 800,
+      })
+      try {
+        await a.runAuthTransition((signal: AbortSignal) => a.apiFetch('/api/auth/login', { method: 'POST', body: '{}', signal }))
+        return 'ok'
+      } catch (error: any) {
+        return error.name
+      }
+    })
+
+    assert.equal(outcome, 'TypeError')
+    assert.equal(proxy.seen.filter((l) => l === 'POST /api/auth/login').length, before, 'nothing reached the real backend and nothing was retried')
+    // O lock foi liberado: uma transição normal funciona logo em seguida.
+    assert.deepEqual(await login(tab, alice.email), { status: 200 })
+    assert.equal(await userOfCookie(ctx), 'alice')
+    await ctx.close()
+  })
+
+  it('headers delivered (cookie applied) but body held past the abort: the cookie is real, /me adopts it', async () => {
+    const ctx = await newContext({ withLocks: true })
+    const tab = await openTab(ctx)
+    await useShortClient(tab, { transition: 800, revalidate: 1500, acquire: 5000 })
+    const release = proxy.hold('body', isLogin)
+
+    await startShort(tab, 'a', shortLoginBody(alice.email))
+    await sleep(2500)
+
+    assert.equal((await result(tab, 'a')).err, 'AbortError')
+    assert.equal(await userOfCookie(ctx), 'alice', 'the Set-Cookie came with the headers, before the abort')
+    assert.deepEqual(await me(tab), { status: 200, user: 'alice' })
+    assert.equal(await tab.evaluate(() => (window as any).short.getIdentityState()), 'resolved')
+    assert.notEqual(await tab.evaluate(() => (window as any).short.getContextId()), null, 'the client adopted the identity from /me')
+    release()
     await ctx.close()
   })
 })

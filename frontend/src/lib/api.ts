@@ -59,8 +59,12 @@ export type ApiClientDeps = {
   randomId: () => string
   /** Web Locks (`navigator.locks`). null/ausente = sem exclusão mútua entre abas (ver runAuthTransition). */
   locks?: LocksLike | null
-  /** Tempo máximo (ms) de uma transição explícita (requisição + leitura da resposta). Padrão 15 s. */
+  /** Tempo máximo (ms) da tarefa de uma transição explícita (CSRF + requisição + leitura da resposta). Padrão 15 s. */
   transitionTimeoutMs?: number
+  /** Tempo máximo (ms) da revalidação (GET /me) feita DENTRO do lock depois de uma falha. Padrão 5 s. */
+  revalidateTimeoutMs?: number
+  /** Tempo máximo (ms) de qualquer GET /me (compartilhado), para que nunca fique pendente. Padrão 8 s. */
+  identityTimeoutMs?: number
   /** Tempo máximo (ms) esperando o lock de outra aba. Padrão 30 s. */
   lockAcquireTimeoutMs?: number
 }
@@ -118,6 +122,8 @@ export const createApiClient = (deps: ApiClientDeps) => {
   const locks = deps.locks ?? null
   const transitionTimeoutMs = deps.transitionTimeoutMs ?? 15_000
   const lockAcquireTimeoutMs = deps.lockAcquireTimeoutMs ?? 30_000
+  const revalidateTimeoutMs = deps.revalidateTimeoutMs ?? 5_000
+  const identityTimeoutMs = deps.identityTimeoutMs ?? 8_000
   /** Fila local (sem Web Locks): serializa as transições desta aba, nunca entre abas. */
   let localTail: Promise<unknown> = Promise.resolve()
 
@@ -187,8 +193,9 @@ export const createApiClient = (deps: ApiClientDeps) => {
 
   channel?.addEventListener('message', (event) => handleRemoteMessage(event.data))
 
-  const loadCsrfToken = async () => {
-    const response = await fetchImpl(`${baseUrl}/api/auth/csrf`, { credentials: 'include', cache: 'no-store' })
+  /** `signal` (opcional) cancela a espera: dentro de uma transição ele é o orçamento de tempo da transição. */
+  const loadCsrfToken = async (signal?: AbortSignal | null) => {
+    const response = await fetchImpl(`${baseUrl}/api/auth/csrf`, { credentials: 'include', cache: 'no-store', ...(signal ? { signal } : {}) })
     const body = (await response.json()) as { success: boolean; data?: { csrfToken?: string } }
     const token = body.data?.csrfToken
 
@@ -230,12 +237,27 @@ export const createApiClient = (deps: ApiClientDeps) => {
     const run = async (): Promise<IdentityResult> => {
       for (let attempt = 0; attempt < 3; attempt++) {
         const startedAtEpoch = epoch
-        const response = await fetchImpl(`${baseUrl}/api/auth/me`, { credentials: 'include', cache: 'no-store' })
+        // Nunca fica pendente: o GET /me é compartilhado (todos esperam por ele) e é usado dentro do lock de transições.
+        const meController = new AbortController()
+        const meTimer = setTimeout(() => meController.abort(), identityTimeoutMs)
+        let response: Response
+        let parsed: { success?: boolean; data?: { user?: unknown; contextId?: string | null } } | null = null
+
+        try {
+          response = await fetchImpl(`${baseUrl}/api/auth/me`, { credentials: 'include', cache: 'no-store', signal: meController.signal })
+
+          if (response.ok) {
+            parsed = (await response.json()) as typeof parsed
+          }
+        } finally {
+          clearTimeout(meTimer)
+        }
+
         let user: unknown = null
         let nextContext: string | null = null
 
         if (response.ok) {
-          const body = (await response.json()) as { success?: boolean; data?: { user?: unknown; contextId?: string | null } }
+          const body: { success?: boolean; data?: { user?: unknown; contextId?: string | null } } = parsed ?? {}
 
           if (!body.success || !body.data?.user || typeof body.data.contextId !== 'string') {
             throw new Error('Unexpected identity response')
@@ -294,7 +316,7 @@ export const createApiClient = (deps: ApiClientDeps) => {
     }
 
     if (UNSAFE_METHODS.has(method)) {
-      headers.set('X-CSRF-Token', csrfToken ?? (await loadCsrfToken()))
+      headers.set('X-CSRF-Token', csrfToken ?? (await loadCsrfToken(init.signal)))
     }
 
     return fetchImpl(`${baseUrl}${path}`, { ...init, method, headers, credentials: 'include', cache: 'no-store' })
@@ -383,10 +405,14 @@ export const createApiClient = (deps: ApiClientDeps) => {
 
   /**
    * Executa uma transição explícita de autenticação (login, registro, logout) em exclusão mútua. `task` recebe um
-   * `signal` que aborta ao fim de `transitionTimeoutMs`: deve repassá-lo a apiFetch e fazer TODO o processamento da
-   * resposta (inclusive atualizar o estado local e chamar markAuthChanged) dentro dela, pois o lock só é solto depois.
+   * `signal` que aborta ao fim de `transitionTimeoutMs`: deve repassá-lo a apiFetch (que o aplica também ao pedido de
+   * token CSRF) e fazer TODO o processamento da resposta (inclusive atualizar o estado local e chamar markAuthChanged)
+   * dentro dela, pois o lock só é solto depois.
+   * Orçamento de tempo com o lock: no máximo `transitionTimeoutMs` (tarefa) + `revalidateTimeoutMs` (revalidação), 20 s
+   * por padrão; toda operação de rede dentro do lock é limitada por um deles. Não há outra espera pendente no lock.
    * Tempo esgotado na espera = AuthBusyError (nada foi enviado). Tempo esgotado na requisição = a tarefa falha (abort)
-   * e o lock é liberado; o resultado no servidor pode ser desconhecido, então a identidade é revalidada (GET /me).
+   * e o lock é liberado. ABORTAR NÃO CANCELA O SERVIDOR: a operação pode ter sido (ou ainda vir a ser) executada, então
+   * o resultado é indeterminado e a identidade é revalidada (GET /me), sem repetir nada automaticamente.
    * Sem Web Locks: serializa só dentro desta aba; entre abas não há garantia de ordem.
    */
   const runAuthTransition = async <T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> => {
@@ -403,12 +429,23 @@ export const createApiClient = (deps: ApiClientDeps) => {
 
     const revalidate = async () => {
       // O navegador é a fonte da verdade (cookie); alinha o estado local sem depender do resultado da tarefa.
+      // Limitada no tempo: o lock nunca fica preso por um GET /me pendente (o GET tem ainda o próprio timeout).
+      let timer: ReturnType<typeof setTimeout> | undefined
+
       try {
-        await ensureIdentity({ force: true })
-        // Faz o painel de conta adotar o que o navegador realmente tem (ex.: o login chegou ao servidor mas a resposta se perdeu).
-        emit(authResyncEvent)
+        await Promise.race([
+          ensureIdentity({ force: true }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('identity revalidation timed out')), revalidateTimeoutMs)
+          }),
+        ])
       } catch {
-        // sem rede/503: o estado fica como estava; operações privadas voltam a revalidar antes de sair
+        // sem rede/503/tempo esgotado: o estado fica como estava; operações privadas revalidam antes de sair
+      } finally {
+        clearTimeout(timer)
+        // Mesmo sem resposta, pede ao painel de conta que adote o que o navegador tem (ex.: o login chegou ao servidor mas a
+        // resposta se perdeu). Acontece FORA do caminho crítico: o painel consulta /me (limitado) sem segurar o lock.
+        emit(authResyncEvent)
       }
     }
 

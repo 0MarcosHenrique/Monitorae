@@ -13,6 +13,14 @@ import {
   sessionExpiredEvent,
 } from '@/lib/api'
 
+/**
+ * 409 `Session replacement conflict`: outra tentativa de entrada deste navegador ainda pode estar sendo concluída (ou o
+ * resultado dela é desconhecido). O servidor libera a troca sozinho depois de um tempo limitado (até cerca de dois
+ * minutos); não é um prazo exato. Nada é repetido, deslogado ou apagado automaticamente.
+ */
+const SESSION_CONFLICT_MESSAGE =
+  'A previous sign-in may still be completing. Please wait up to about two minutes before trying again.'
+
 type AuthMode = 'login' | 'register'
 
 type AuthUser = {
@@ -123,7 +131,7 @@ export function AuthPanel() {
 
           if (!response.ok || !body.success) {
             if (response.status === 409 && body.error === 'Session replacement conflict') {
-              setMessage('Another sign-in from this browser was in progress. Try again.')
+              setMessage(SESSION_CONFLICT_MESSAGE)
             } else if (response.status === 503) {
               setMessage(
                 mode === 'register'
