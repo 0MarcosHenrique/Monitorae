@@ -127,6 +127,7 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
     const changed = previousStatus !== null && previousStatus !== newStatus
     let intents: AlertIntent[] = []
 
+    // `lastCheckedAt` = INÍCIO da observação aceita mais nova (não o instante da gravação). Só observações aceitas chegam aqui.
     await tx.endpoint.update({ where: { id: endpoint.id }, data: { currentStatus: newStatus, lastCheckedAt: observedAt } })
 
     if (changed && newStatus === 'DOWN') {

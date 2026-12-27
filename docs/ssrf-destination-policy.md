@@ -573,3 +573,43 @@ da regra, lease perdido esperando o lock, abort durante a persistência, abort n
 compatibilidade com histórico e alertas legítimos; SKY-04: POST, PUT, DELETE
 concorrentes com a reconciliação, plano velho, duas reconciliações, falhas do Redis, recuperação, ausência de duplicatas,
 preservação dos outros monitores), com barreiras determinísticas. Contra o código anterior: 7 e 5 testes falham.
+
+### 16.4 Auditoria complementar (01C.11.1)
+**R2 — consistência imediata × convergência eventual.** O que é garantido: *convergência*. Quando todas as operações em
+andamento terminam, o Redis iguala o PostgreSQL. Prova: o último upsert a ser APLICADO no Redis pertence a um ator Z que
+relê o banco DEPOIS de aplicá-lo; a última gravação do intervalo no banco aconteceu antes de o upsert correspondente ser
+aplicado, logo antes da releitura de Z, que vê o valor final e, se for diferente do seu, repete o upsert. O que NÃO é
+garantido: *consistência imediata*. Um upsert antigo aplicado por outro ator fica visível no Redis até o dono dele reler o
+banco (janela de milissegundos, teste 17), e se o dono morrer entre o upsert e a releitura (processo encerrado, resposta
+perdida) a divergência dura até a próxima reconciliação periódica (60 s, teste 18). Foi verificado de forma exaustiva que
+nenhuma ordem de aplicação de três upserts concorrentes (reconciliador com intervalo velho e duas edições da API) deixa
+divergência permanente (teste 16, as 6 permutações). Nenhuma mudança de código foi necessária, e um lock distribuído não
+se justifica: ele só trocaria a janela de milissegundos por outra (a expiração do próprio lock) sem eliminar o caso do
+dono que morre.
+
+**SKY-03 — limitações reais do timestamp em milissegundos.**
+- `lastCheckedAt` é `timestamp(3)` e o Prisma entrega `Date` (ms): o `clock_timestamp()` do Postgres (µs) é truncado. Duas
+  observações no MESMO milissegundo são indistinguíveis; a regra trata o empate como obsoleto, então a segunda a confirmar
+  é descartada mesmo que tenha começado alguns microssegundos depois. O efeito é perder UMA observação simultânea (ela
+  continua no histórico), nunca produzir um estado ou alerta incoerente.
+- O tempo medido é de INÍCIO da observação. Um check muito lento que começou antes de outro mais rápido é considerado mais
+  antigo, mesmo tendo terminado por último: é a regra pretendida (o "mais novo" é o que começou depois).
+- O relógio do Postgres não é monotônico (ajuste de NTP, salto para trás): checks legítimos podem parecer obsoletos até o
+  relógio alcançar `lastCheckedAt`. Para uma garantia estrita, a alternativa é fencing persistente (contador por monitor),
+  que exige migration e aprovação.
+- Os testes não dependem de temporização: a ordem entre observações é imposta por barreiras e `waitClockPast` espera o
+  relógio do banco passar para o milissegundo seguinte; empates são produzidos com o relógio simulado.
+
+### 16.5 Isolamento dos testes de integração (01C.11.1)
+Incidente da 01C.11: um import estático de `src/lib/prisma` antes de `startTestApp()` ligou o `PrismaClient` ao banco de
+desenvolvimento (o Prisma lê o `.env` sozinho) e os testes gravaram lá. Proteção em camadas, todas antes da primeira
+consulta (`tests/helpers/isolation.ts`):
+1. `npm test` carrega `tests/helpers/isolationPreload.ts` (`--import`), que troca `DATABASE_URL` por um valor BLOQUEADO
+   (porta 1) antes de qualquer módulo, e `REDIS_URL` também, mas só quando ela existe no ambiente: um cliente criado cedo
+   não alcança nada. (Definir `REDIS_URL` sempre fazia módulos que hoje falham cedo criarem clientes que reconectam sem
+   parar e deixava a suíte mais lenta o bastante para derrubar o teste de navegador, sensível a temporização.)
+2. `startTestApp()` recusa começar se já existe um PrismaClient (`globalThis.prisma`), antes de subir infraestrutura.
+3. `assertDisposableDatabase/Redis`: só loopback, banco `monitorae_test_*` e portas efêmeras (>= 1024) fora das de
+   desenvolvimento (5432, 5433, 6379, 6380).
+Testes negativos (`testIsolation.test.ts`) com configuração de desenvolvimento SIMULADA, sem Docker e sem consultas.
+Limite: rodar `npx tsx --test` direto, sem o preload, perde a camada 1 (as camadas 2 e 3 continuam); use `npm test`.

@@ -403,6 +403,38 @@ describe('SKY-03: an older observation cannot overwrite a newer state', { skip }
 
     assert.deepEqual(times, [...times].sort((x, y) => x - y))
   })
+
+  it('9: a stale result has no side effects beyond its history row: no status event is published, no alert is created or delivered, lastCheckedAt is the start of the newest ACCEPTED observation', async () => {
+    const { userId } = await t.register()
+    const endpoint = await monitor(userId)
+    const [older, newer] = [plan(200, true), plan(500)] // o UP mais antigo terminaria depois do DOWN mais novo: se fosse aplicado, publicaria DOWN->UP
+    const subscriber = t.raw.duplicate()
+    const events: string[] = []
+
+    await subscriber.subscribe('endpoint-status-changed')
+    subscriber.on('message', (_channel, message) => events.push(message))
+    use(older, newer)
+
+    const first = run(endpoint.id)
+
+    await older.reached.promise
+    await waitClockPast((await t.prisma.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`)[0].now)
+    await run(endpoint.id)
+    older.hold!.release()
+    assert.equal((await first)?.stale, true)
+
+    // Barreira de ordem no Redis: um comando no MESMO canal só retorna depois de os eventos anteriores terem sido entregues.
+    await t.raw.publish('endpoint-status-changed', 'barrier')
+    for (let waited = 0; !events.includes('barrier') && waited < 5000; waited += 2) await tick()
+    subscriber.disconnect()
+
+    const finalState = await snapshot(endpoint.id)
+
+    assert.deepEqual(events.filter((message) => message !== 'barrier').map((message) => JSON.parse(message).status), ['DOWN'], 'a stale result published a status event')
+    assert.deepEqual([finalState.status, finalState.incidents, finalState.alerts, posts.length], ['DOWN', 1, ['DOWN'], 1])
+    assert.equal(finalState.history.length, 2, 'the stale observation stays in the history')
+    assert.equal(finalState.lastCheckedAt?.getTime(), finalState.history[1].checkedAt.getTime(), 'lastCheckedAt must be the START of the newest accepted observation')
+  })
 })
 
 // =====================================================================================================================
@@ -637,6 +669,126 @@ describe('SKY-04 R2: a reconciler with an old interval cannot permanently overwr
     await rounds()
 
     for (const monitor of monitors) await expectConsistent(monitor.id)
+  })
+})
+
+describe('SKY-04 R2 (audit 01C.11.1): immediate consistency vs eventual convergence', { skip }, () => {
+  beforeEach(async () => {
+    await t.prisma.endpoint.updateMany({ data: { isActive: false } })
+    await queue.obliterate({ force: true })
+  })
+  afterEach(() => mock.restoreAll())
+
+  /** Segura cada upsert do monitor até o teste liberar; `landed[k]` resolve quando o upsert k JÁ foi aplicado no Redis. */
+  const holdUpserts = (monitorId: string, holding: number) => {
+    const original = queue.upsertJobScheduler.bind(queue) as (...args: unknown[]) => Promise<unknown>
+    const arrived = Array.from({ length: holding }, gate)
+    const release = Array.from({ length: holding }, gate)
+    const landed = Array.from({ length: holding }, gate)
+    let count = 0
+
+    mock.method(queue, 'upsertJobScheduler', (async (...args: unknown[]) => {
+      if (!String(args[0]).includes(monitorId) || count >= holding) return original(...args)
+
+      const index = count++
+
+      arrived[index].release()
+      await release[index].promise
+
+      const value = await original(...args)
+
+      landed[index].release()
+
+      return value
+    }) as never)
+
+    return { arrived, release, landed }
+  }
+  const permutations = <T,>(items: T[]): T[][] => (items.length <= 1 ? [items] : items.flatMap((item, i) => permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest])))
+
+  it('16: every landing order of three concurrent upserts (a reconciler with a stale interval and two API edits) ends with Redis equal to PostgreSQL', async () => {
+    const { tab, userId } = await t.register()
+
+    for (const order of permutations([0, 1, 2])) {
+      const monitor = await create(userId, `perm-${order.join('')}`, 60)
+      const held = holdUpserts(monitor.id, 3)
+      const reconciling = rounds() // lê 60 e fica parado no upsert (índice 0)
+
+      await held.arrived[0].promise
+
+      const editA = tab.req('PUT', `/api/endpoints/${monitor.id}`, { body: { interval: 100 } }) // grava 100 no banco; upsert parado (índice 1)
+
+      await held.arrived[1].promise
+
+      const editB = tab.req('PUT', `/api/endpoints/${monitor.id}`, { body: { interval: 200 } }) // grava 200 (último) ; upsert parado (índice 2)
+
+      await held.arrived[2].promise
+
+      for (const index of order) {
+        held.release[index].release() // o upsert `index` é aplicado agora; o próximo só depois
+        await held.landed[index].promise
+      }
+
+      await Promise.all([reconciling, editA, editB])
+      mock.restoreAll()
+      assert.equal((await row(monitor.id)).interval, 200)
+      assert.equal((await schedulerOf(monitor.id))?.every, 200_000, `landing order ${order.join('>')} left Redis diverged from PostgreSQL`)
+      await expectConsistent(monitor.id)
+    }
+  })
+
+  it('17: IMMEDIATE consistency is not guaranteed, only convergence: a stale upsert is visible in Redis until its owner re-reads PostgreSQL, then it is corrected', async () => {
+    const { tab, userId } = await t.register()
+    const monitor = await create(userId, 'transient', 60)
+    const held = holdUpserts(monitor.id, 1)
+    const reconciling = rounds()
+
+    await held.arrived[0].promise
+    assert.equal((await tab.req('PUT', `/api/endpoints/${monitor.id}`, { body: { interval: 120 } })).statusCode, 200)
+    assert.equal((await schedulerOf(monitor.id))?.every, 120_000)
+    held.release[0].release()
+    await held.landed[0].promise // o upsert velho (60 s) acabou de ser aplicado; o dono ainda não releu o banco
+
+    const transient = (await schedulerOf(monitor.id))?.every
+
+    await reconciling
+
+    assert.equal(transient, 60_000, 'the stale upsert is expected to be briefly visible (eventual, not immediate, consistency)')
+    assert.equal((await schedulerOf(monitor.id))?.every, 120_000, 'the owner did not converge after re-reading PostgreSQL')
+  })
+
+  it('18: if the owner of a stale upsert is lost after the upsert and before re-reading (reply lost / process death), Redis stays divergent until the next round, which corrects it', async () => {
+    const { tab, userId } = await t.register()
+    const monitor = await create(userId, 'owner-dies', 60)
+    const original = queue.upsertJobScheduler.bind(queue) as (...args: unknown[]) => Promise<unknown>
+    const arrived = gate()
+    const release = gate()
+    let first = true
+
+    mock.method(queue, 'upsertJobScheduler', (async (...args: unknown[]) => {
+      if (!first || !String(args[0]).includes(monitor.id)) return original(...args)
+
+      first = false
+      arrived.release()
+      await release.promise
+      await original(...args) // o comando FOI aplicado no Redis...
+
+      throw new Error('connection lost after the command was applied') // ...mas o dono não chega à releitura do banco
+    }) as never)
+
+    const reconciling = rounds()
+    const outcome = reconciling.then(() => 'completed', (error: Error) => error.message)
+
+    await arrived.promise
+    assert.equal((await tab.req('PUT', `/api/endpoints/${monitor.id}`, { body: { interval: 120 } })).statusCode, 200)
+    release.release()
+    assert.match(await outcome, /connection lost/)
+    mock.restoreAll()
+    assert.equal((await schedulerOf(monitor.id))?.every, 60_000, 'expected the divergence to persist until the next round')
+
+    await rounds() // a reconciliação periódica (60 s em produção)
+    assert.equal((await schedulerOf(monitor.id))?.every, 120_000)
+    await expectConsistent(monitor.id)
   })
 })
 
