@@ -519,3 +519,57 @@ header deve apontar o monitor para a URL final. Isso é intencional.
 `outboundHttp.test.ts`, bloco "redirect header policy (SKY-01)" (Authorization, Cookie, header com segredo, nomes
 inocentes, Accept/User-Agent, mesma origem, porta, hostname, protocolo, cadeia, retorno à origem inicial, destino privado,
 métodos e corpos, ausência de segredos em logs e erros) e o teste 9 reescrito. Contra o código antigo, 8 deles falham.
+
+## 16. Ordenação dos checks e concorrência de agendamentos (01C.11, SKY-03 e SKY-04)
+
+### 16.1 SKY-03 — um resultado antigo ou inválido não sobrescreve um estado mais novo
+**Problema.** O estado do monitor era decidido por quem CONFIRMAVA por último a transação, não pela observação mais nova:
+um check lento (DOWN) que começou antes e terminou depois de um check rápido (UP) revertia o monitor para DOWN, com
+incidente e alerta espúrios; uma execução cujo lease já se perdera (sinal abortado enquanto a transação esperava o
+`FOR UPDATE`) também persistia status, incidente e alerta.
+
+**Regra (dentro da transação protegida por `FOR UPDATE`, em `healthCheckRunner.ts`).**
+- *Instante da observação* = `clock_timestamp()` do **PostgreSQL**, lido imediatamente ANTES de o check começar. É a mesma
+  fonte de tempo para API e workers (sem desvio de relógio entre máquinas); a ordem entre checks é a ordem de INÍCIO.
+- *Guarda monotônica*: com o lock da linha, a observação só altera o monitor se `observedAt > Endpoint.lastCheckedAt`.
+  `lastCheckedAt` passa a ser o instante da última observação APLICADA, e só avança por observações aceitas: um resultado
+  obsoleto nunca o adianta.
+- *Empate* (mesmo milissegundo, a resolução da coluna): conta como obsoleta. O primeiro a confirmar vence; o segundo é
+  descartado, sem flip-flop.
+- *Resultado descartado por obsolescência*: continua no histórico (`HealthCheck`, com `checkedAt` = instante da
+  observação, então o histórico fica ordenado pela observação e não pela ordem de gravação), mas não altera status,
+  incidente, alerta nem `lastCheckedAt`. O retorno traz `stale: true` e o status vigente (a rota manual continua
+  respondendo 201 com a observação feita).
+- *Abort*: depois de adquirir o lock, e antes de qualquer alteração, o runner reverifica `signal.aborted`. Abortado =
+  `CheckDiscardedError`, a transação inteira é desfeita e o `HealthCheck` já gravado é removido (resultado não confiável).
+
+**Janela residual (documentada, não eliminável sem fencing do lease).** O lease do slot vive no Redis e o commit no
+Postgres: não existe operação atômica entre os dois. Um abort que chegue DEPOIS da reverificação e antes do commit (ou
+durante a entrega) não desfaz uma transação que já é consistente (status + incidente + intenção de alerta completos, alerta
+pendente, entrega pulada). Por isso a guarda monotônica é a defesa principal: mesmo nessa janela, um resultado só se aplica
+se for mais novo que o estado vigente.
+
+**Limites da ordenação por tempo.** (a) Um salto do relógio do PostgreSQL para trás (ajuste de NTP) faz checks legítimos
+parecerem antigos até o relógio alcançar `lastCheckedAt`; (b) resolução de milissegundo (empates resolvidos como acima).
+Se for necessário um critério estrito, a alternativa é um *fencing persistente* (contador por monitor no Postgres,
+incrementado ao iniciar o check): exige migration e aprovação, e não foi implementada.
+
+### 16.2 SKY-04 — a reconciliação BullMQ não remove nem sobrescreve agendamentos válidos
+- **R1 (remoção a partir de snapshot velho).** Os agendamentos agora são lidos ANTES dos monitores: um agendamento só
+  existe depois de o monitor existir no banco, então nenhum monitor com agendamento no snapshot fica fora da leitura de
+  monitores. Além disso, na hora de remover, o monitor é RELIDO: ativo → o agendamento é mantido (e corrigido, se o
+  intervalo divergir); inativo/inexistente → removido. Não há reativação de monitor (só a criação define `isActive = true`),
+  então a decisão de remover não pode ser invalidada depois da releitura.
+- **R2 (sobrescrita do intervalo).** `upsertSchedulerIfActive` agora faz upsert, relê o monitor e repete o upsert enquanto o
+  intervalo do banco for diferente do gravado (no máximo 5 vezes; depois, a reconciliação periódica fecha a diferença).
+  Prova: seja `v` o valor gravado e R a releitura. Se R vê `w ≠ v`, repete com `w`. Se R vê `v`, qualquer edição posterior
+  grava o banco DEPOIS de R e faz o upsert DEPOIS disso, portanto vence. Nenhuma sincronização por tempo.
+- Reescritas desnecessárias continuam evitadas (um upsert adia a próxima execução): só se reescreve quando o agendamento
+  falta ou diverge.
+
+### 16.3 Testes
+`sky03-04.integration.test.ts` (SKY-03: A DOWN antes / B UP depois, o espelho, manual × agendado, empate, fronteira
+da regra, lease perdido esperando o lock, abort durante a persistência, abort na entrega, falha de persistência, timeout,
+compatibilidade com histórico e alertas legítimos; SKY-04: POST, PUT, DELETE
+concorrentes com a reconciliação, plano velho, duas reconciliações, falhas do Redis, recuperação, ausência de duplicatas,
+preservação dos outros monitores), com barreiras determinísticas. Contra o código anterior: 7 e 5 testes falham.

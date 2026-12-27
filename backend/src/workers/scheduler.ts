@@ -49,26 +49,48 @@ const upsertScheduler = async (endpoint: Pick<Endpoint, 'id' | 'interval'>) => {
   await healthCheckQueue.upsertJobScheduler(asBullId(schedulerId(endpoint.id)), { every, startDate: Date.now() + every }, { name: 'check' as const, data })
 }
 
+/** Tentativas de convergência do intervalo (cada uma exige que o banco tenha mudado de novo durante o upsert). */
+const MAX_CONVERGENCE_ATTEMPTS = 5
+
 /**
- * Upsert seguido de releitura (01C.9). O monitor pode ser excluído (soft delete: `isActive = false`) ENTRE a leitura que
- * decidiu agendar e o upsert; sem isto o upsert recriaria o agendamento de um monitor já excluído.
+ * Upsert seguido de releitura (01C.9 e 01C.11). Duas corridas, uma só técnica (sem lock distribuído, porque Postgres e
+ * Redis não têm transação em comum): gravar o agendamento e, DEPOIS, reler o monitor no banco.
  *
- * Por que a releitura fecha a corrida (sem lock distribuído): a exclusão faz (D1) gravar `isActive = false` e (D2) remover o
- * agendamento. Seja (U) o upsert e (R) a releitura, com U antes de R.
- *  - Se R ainda vê o monitor ativo, D1 acontece depois de R, logo D2 acontece depois de U e remove o agendamento.
- *  - Se R vê o monitor inativo, a remoção compensatória abaixo o apaga.
- * Só sobra janela se D2 falhar (Redis fora do ar): então o reconciliador periódico remove o agendamento órfão (<= 60 s) e,
- * se o job disparar antes, o worker o descarta e remove o agendamento. Nenhum check é executado em monitor inativo.
- * A remoção é só do agendamento DESTE monitor (e do próximo job que ele gerou); nada de outros monitores é tocado.
+ * Seja U o upsert com o intervalo `v` e R a releitura (U antes de R).
+ *  - EXCLUSÃO (01C.9): a exclusão faz (D1) `isActive = false` no banco e (D2) remove o agendamento. Se R ainda vê o monitor
+ *    ativo, D1 vem depois de R, logo D2 vem depois de U e remove o agendamento. Se R o vê inativo, o agendamento é
+ *    removido aqui.
+ *  - INTERVALO (SKY-04 R2): a edição faz (E1) gravar o intervalo `w` e (E2) fazer o upsert com `w`. Um reconciliador (ou
+ *    outra edição) com um `v` LIDO ANTES pode fazer U depois de E2 e sobrescrever `w`. Se R vê `w ≠ v`, repete o upsert com
+ *    `w`; se R vê `v`, então E1 vem depois de R, logo E2 vem depois de U e `w` prevalece. O laço só termina com R igual
+ *    ao valor gravado (ou monitor inativo), então o ÚLTIMO upsert é sempre coerente com a última leitura.
+ * Só sobra janela se uma operação do Redis falhar: a exceção sobe (a rota responde `scheduling: pending`) e o reconciliador
+ * periódico corrige em até 60 s; se um job disparar antes em monitor inativo, o worker o descarta e remove o agendamento.
+ * A remoção é só do agendamento DESTE monitor; nada de outros monitores é tocado.
  */
 const upsertSchedulerIfActive = async (endpoint: Pick<Endpoint, 'id' | 'interval'>) => {
-  await upsertScheduler(endpoint)
+  let interval = endpoint.interval
 
-  const current = await prisma.endpoint.findUnique({ where: { id: endpoint.id }, select: { isActive: true } })
+  for (let attempt = 1; attempt <= MAX_CONVERGENCE_ATTEMPTS; attempt += 1) {
+    await upsertScheduler({ id: endpoint.id, interval })
 
-  if (!current?.isActive) {
-    await healthCheckQueue.removeJobScheduler(schedulerId(endpoint.id))
+    const current = await prisma.endpoint.findUnique({ where: { id: endpoint.id }, select: { isActive: true, interval: true } })
+
+    if (!current?.isActive) {
+      await healthCheckQueue.removeJobScheduler(schedulerId(endpoint.id))
+
+      return
+    }
+
+    if (current.interval === interval) {
+      return
+    }
+
+    interval = current.interval
   }
+
+  // Edições em rajada sem parar: o agendamento fica com o último valor gravado e a reconciliação periódica fecha a diferença.
+  logSafeError('SCHEDULER', new Error('interval did not converge'), { stage: 'upsert-converge', attempts: MAX_CONVERGENCE_ATTEMPTS })
 }
 
 export const addEndpointJob = async (endpoint: Pick<Endpoint, 'id' | 'interval'>) => {
@@ -94,9 +116,12 @@ const listLegacyKeys = async () => {
 
 /** Calcula (sem alterar nada) o que falta para o Redis refletir os monitores ativos. */
 export const planSchedules = async ({ includeLegacy = true } = {}): Promise<ReconcilePlan> => {
-  const endpoints = await prisma.endpoint.findMany({ where: { isActive: true }, select: { id: true, interval: true } })
+  // Ordem importa (SKY-04 R1): os agendamentos são lidos ANTES dos monitores. Um agendamento que aparece no Redis só é
+  // criado depois de o monitor existir no banco, então todo monitor com agendamento neste snapshot já está na leitura de
+  // monitores a seguir e não é confundido com órfão. (A releitura na hora de remover cobre o resto.)
   // Um agendamento removido durante a leitura pode vir `undefined`: é ignorado.
   const schedulers = (await healthCheckQueue.getJobSchedulers()).filter((scheduler) => scheduler?.key && isOwnScheduler(scheduler.key))
+  const endpoints = await prisma.endpoint.findMany({ where: { isActive: true }, select: { id: true, interval: true } })
   const byId = new Map(schedulers.map((scheduler) => [scheduler.key, Number(scheduler.every)]))
   const activeIds = new Set(endpoints.map((endpoint) => schedulerId(endpoint.id)))
   const plan: ReconcilePlan = { create: [], update: [], removeSchedulers: [], legacyKeys: includeLegacy ? await listLegacyKeys() : [] }
@@ -134,7 +159,24 @@ export const reconcileSchedules = async ({ dryRun = false, removeLegacy = false,
     await upsertSchedulerIfActive(endpoint)
   }
 
+  // Remoção com revalidação (SKY-04 R1): o plano é um snapshot e pode estar velho. Antes de remover, o monitor é relido;
+  // se está ativo, o agendamento é dele e é mantido (se o intervalo divergir, é corrigido). Monitor inativo/inexistente
+  // não volta a ficar ativo (não há reativação), então a decisão de remover não pode ser invalidada depois da releitura.
   for (const key of plan.removeSchedulers) {
+    const endpointId = key.slice(SCHEDULER_PREFIX.length)
+    const current = await prisma.endpoint.findUnique({ where: { id: endpointId }, select: { id: true, interval: true, isActive: true } })
+
+    if (current?.isActive) {
+      // Reescrever só se faltar ou divergir: um upsert à toa adiaria a próxima execução do monitor.
+      const existing = await healthCheckQueue.getJobScheduler(key)
+
+      if (!existing || Number(existing.every) !== current.interval * 1000) {
+        await upsertSchedulerIfActive(current)
+      }
+
+      continue
+    }
+
     await healthCheckQueue.removeJobScheduler(key)
   }
 

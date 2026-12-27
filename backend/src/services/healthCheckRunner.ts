@@ -31,7 +31,30 @@ const publishStatusChange = async (endpointId: string, status: string) => {
 /** O check foi cancelado porque o lease do slot se perdeu: o resultado não é confiável e não deve virar DOWN nem alerta. */
 export class CheckDiscardedError extends Error {}
 
-type TransitionOutcome = { previousStatus: string | null; intents: AlertIntent[]; name: string } | null
+type TransitionOutcome =
+  | { stale: false; previousStatus: string | null; intents: AlertIntent[]; name: string }
+  | { stale: true; currentStatus: string | null }
+  | null
+
+/**
+ * Instante da OBSERVAÇÃO (01C.11): o relógio do PostgreSQL (`clock_timestamp()`), lido imediatamente ANTES de o check
+ * começar. Todos os processos (API, workers) usam a mesma fonte de tempo, então não há desvio de relógio entre máquinas
+ * e a ordem entre checks do mesmo monitor é a ordem de INÍCIO. O Postgres devolve microssegundos; o Prisma/coluna
+ * `timestamp(3)` guarda milissegundos, e é nessa resolução que a comparação é feita (empate = ver `isStale`).
+ */
+const observationClock = async (): Promise<Date> => {
+  const rows = await prisma.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`
+
+  return rows[0].now
+}
+
+/**
+ * Guarda monotônica: uma observação só pode alterar o estado do monitor se for ESTRITAMENTE mais nova que a última já
+ * aplicada (`Endpoint.lastCheckedAt`). Empate (mesmo milissegundo) conta como obsoleta: o primeiro a confirmar vence e o
+ * segundo é descartado, sem flip-flop. `lastCheckedAt` só avança por observações aceitas, então um resultado obsoleto
+ * nunca o adianta.
+ */
+export const isStale = (observedAt: Date, lastAppliedAt: Date | null): boolean => lastAppliedAt !== null && observedAt.getTime() <= lastAppliedAt.getTime()
 
 /**
  * Um check, em três passos independentes (01C.7):
@@ -42,6 +65,7 @@ type TransitionOutcome = { previousStatus: string | null; intents: AlertIntent[]
  *  3. depois do commit, a entrega externa (Discord/Telegram/SMTP), que pode falhar sem afetar nada acima.
  */
 export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, signal?: AbortSignal) => {
+  const observedAt = await observationClock()
   const result = await runHealthCheck({
     url: endpoint.url,
     method: endpoint.method,
@@ -74,22 +98,36 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
       isUp: result.isUp,
       responseBody: result.responseBody,
       errorMessage: result.errorMessage,
+      // O histórico é ordenado pela observação (início do check), não pela ordem em que as gravações terminaram.
+      checkedAt: observedAt,
     },
   })
 
   const transition: TransitionOutcome = await prisma.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<{ currentStatus: string | null; isActive: boolean; name: string }[]>`SELECT "currentStatus", "isActive", "name" FROM "Endpoint" WHERE "id" = ${endpoint.id} FOR UPDATE`
+    const rows = await tx.$queryRaw<{ currentStatus: string | null; isActive: boolean; name: string; lastCheckedAt: Date | null }[]>`SELECT "currentStatus", "isActive", "name", "lastCheckedAt" FROM "Endpoint" WHERE "id" = ${endpoint.id} FOR UPDATE`
     const row = rows[0]
 
     if (!row || !row.isActive) {
       return null
     }
 
+    // Revalidação DENTRO da transação, com o lock da linha já adquirido: o lease pode ter sido perdido enquanto a
+    // transação esperava o lock. Lançar aqui desfaz a transação inteira (nada de status, incidente nem alerta).
+    if (signal?.aborted) {
+      throw new CheckDiscardedError()
+    }
+
+    // Observação mais antiga que a já aplicada: o resultado fica no histórico, mas não toca status, incidente, alerta
+    // nem `lastCheckedAt`. O estado do monitor só reflete a observação mais nova.
+    if (isStale(observedAt, row.lastCheckedAt)) {
+      return { stale: true as const, currentStatus: row.currentStatus }
+    }
+
     const previousStatus = row.currentStatus
     const changed = previousStatus !== null && previousStatus !== newStatus
     let intents: AlertIntent[] = []
 
-    await tx.endpoint.update({ where: { id: endpoint.id }, data: { currentStatus: newStatus, lastCheckedAt: new Date() } })
+    await tx.endpoint.update({ where: { id: endpoint.id }, data: { currentStatus: newStatus, lastCheckedAt: observedAt } })
 
     if (changed && newStatus === 'DOWN') {
       // No máximo um incidente aberto por monitor, mesmo que um retry reprocesse a transição.
@@ -120,11 +158,22 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
       }
     }
 
-    return { previousStatus, intents, name: row.name }
+    return { stale: false as const, previousStatus, intents, name: row.name }
+  }).catch(async (error) => {
+    if (error instanceof CheckDiscardedError) {
+      // Resultado não confiável (lease perdido): nada dele permanece, nem no histórico.
+      await prisma.healthCheck.deleteMany({ where: { id: healthCheck.id } }).catch((deleteError) => logSafeError('STATUS', deleteError, { stage: 'discard-history' }))
+    }
+
+    throw error
   })
 
   if (!transition) {
     return null
+  }
+
+  if (transition.stale) {
+    return { healthCheck, result, previousStatus: transition.currentStatus, currentStatus: transition.currentStatus, stale: true as const }
   }
 
   if (transition.previousStatus !== null && transition.previousStatus !== newStatus) {

@@ -374,10 +374,11 @@ describe('F: scheduling after persisting', { skip }, () => {
   it('5: a monitor deleted while a reconciliation is running does not get a schedule', async () => {
     const { userId } = await t.register()
     const endpoint = await monitor(userId, { interval: 77 })
-    const original = queue.getJobSchedulers.bind(queue)
+    const original = queue.getRepeatableJobs.bind(queue)
 
-    // A exclusão acontece exatamente entre o plano e a aplicação.
-    mock.method(queue, 'getJobSchedulers', async (...args: Parameters<typeof original>) => {
+    // A exclusão acontece exatamente entre o plano e a aplicação. Desde a 01C.11 o plano lê agendamentos e monitores e só
+    // então os repeatables legados (`getRepeatableJobs`, último passo do plano): é nesse ponto que a barreira fica.
+    mock.method(queue, 'getRepeatableJobs', async (...args: Parameters<typeof original>) => {
       const result = await original(...args)
 
       await t.prisma.endpoint.update({ where: { id: endpoint.id }, data: { isActive: false } })
