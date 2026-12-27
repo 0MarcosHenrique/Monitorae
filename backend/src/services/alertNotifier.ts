@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client'
 import nodemailer from 'nodemailer'
 import { prisma } from '../lib/prisma'
 import { logSafeError, WebhookConfigError, WebhookResponseError } from '../lib/safeLog'
@@ -205,34 +206,51 @@ export const deliverAlert = async (channel: AlertChannel, message: string, signa
   }
 }
 
-export const createAndDispatchAlerts = async ({ endpointId, type, message }: AlertInput, signal?: AbortSignal) => {
+type AlertWriter = Pick<Prisma.TransactionClient, 'alert'>
+export type AlertIntent = { id: string; channel: AlertChannel; message: string }
+
+/**
+ * Registra a INTENÇÃO de alerta (linha `Alert` com sent=false) usando o cliente recebido, normalmente a transação que
+ * também grava o status e o incidente: ou tudo é gravado, ou nada. A linha é o registro durável; a entrega externa é um
+ * passo separado (`deliverAlertIntents`), sempre FORA da transação.
+ */
+export const createAlertIntents = async (db: AlertWriter, { endpointId, type, message }: AlertInput): Promise<AlertIntent[]> => {
   const configuredChannels = getConfiguredChannels()
   const channels = configuredChannels.length > 0 ? configuredChannels : ['EMAIL' as AlertChannel]
+  const intents: AlertIntent[] = []
 
   for (const channel of channels) {
-    const alert = await prisma.alert.create({
-      data: {
-        endpointId,
-        type,
-        channel,
-        message,
-      },
-    })
+    const alert = await db.alert.create({ data: { endpointId, type, channel, message } })
 
-    const sent = await deliverAlert(channel, message, signal)
+    intents.push({ id: alert.id, channel, message })
+  }
+
+  return intents
+}
+
+/**
+ * Entrega as intenções já gravadas. Falha de entrega (Discord, Telegram, SMTP) nunca desfaz nada nem propaga erro: a
+ * linha continua com sent=false. Falhar ao MARCAR como enviado também é só registrado (a mensagem já saiu).
+ */
+export const deliverAlertIntents = async (intents: AlertIntent[], signal?: AbortSignal) => {
+  for (const intent of intents) {
+    if (signal?.aborted) {
+      return
+    }
+
+    const sent = await deliverAlert(intent.channel, intent.message, signal)
 
     if (sent) {
       try {
-        await prisma.alert.update({
-          where: { id: alert.id },
-          data: {
-            sent: true,
-            sentAt: new Date(),
-          },
-        })
+        await prisma.alert.update({ where: { id: intent.id }, data: { sent: true, sentAt: new Date() } })
       } catch (error) {
-        logSafeError('ALERT', error, { channel, stage: 'mark-sent' })
+        logSafeError('ALERT', error, { channel: intent.channel, stage: 'mark-sent' })
       }
     }
   }
+}
+
+/** Grava e entrega em sequência (sem transação externa). Mantido para usos simples e testes. */
+export const createAndDispatchAlerts = async (input: AlertInput, signal?: AbortSignal) => {
+  await deliverAlertIntents(await createAlertIntents(prisma, input), signal)
 }

@@ -404,3 +404,48 @@ simultâneas: pico 8, restante 429 com `Retry-After`; o limite de 10/min por usu
 Alertas inline no job (SMTP lento ainda custa segundos de slot); F (falha da fila após o commit) e G (falha de alerta após
 atualizar o status) seguem abertos, por decisão; alertas continuam globais do operador; a limpeza dos legados em Redis de
 desenvolvimento depende da execução manual do script.
+
+## 13. Consistência: agendamento após o commit e transição de status (01C.7)
+
+Corrige os achados F e G. **Sem schema novo, sem migration e sem dependências.**
+
+### 13.1 Achado F — agendar depois de salvar
+Causa: o monitor é gravado no Postgres e só então agendado no Redis; não há transação comum, e uma falha do Redis virava
+HTTP 500 com o monitor já salvo (e o cliente repetia o POST).
+Agora: POST, PUT e DELETE respondem com a verdade (201/200 — o dado foi salvo) e, se o agendamento falhar, acrescentam
+`meta.scheduling = "pending"`; o erro é registrado sem dados sensíveis. A cota continua contando o monitor salvo.
+A recuperação é a reconciliação idempotente do 01C.6, agora também **periódica** (`startScheduleReconciler`, a cada 60 s,
+sem sobreposição, tolerante a rodadas que falham) além do boot. Ela cria agendamentos que faltam, corrige intervalos e remove
+agendamentos de monitores inativos; reexecutar nunca duplica. Um monitor apagado durante a reconciliação não recebe
+agendamento (a aplicação relê os monitores ativos) e, se receber, o job órfão se remove.
+Alternativas descartadas: compensar apagando o monitor (a própria compensação pode falhar; o cliente veria "erro" e o
+dado sumiria); outbox de agendamento (exigiria tabela nova, ver 13.4).
+
+### 13.2 Achado G — status, incidente e alerta
+Causa: o status era gravado antes do incidente e do alerta, em passos separados e com a entrega no meio; falhar depois do
+`update` perdia a transição (o check seguinte via DOWN→DOWN), e checks concorrentes liam o mesmo status anterior e
+duplicavam incidente e alerta.
+Agora, em três passos independentes:
+1. o `HealthCheck` é gravado sozinho (um resultado válido nunca é desfeito por falha de incidente/alerta/entrega);
+2. **uma transação** com `SELECT … FOR UPDATE` na linha do monitor grava o novo status, o incidente (no máximo um aberto;
+   `UP_AGAIN` resolve todos os abertos) e as **intenções de alerta** (linhas `Alert` com `sent=false`). Ou tudo, ou nada: se
+   falhar, o status não muda e a transição é detectada de novo no retry/próximo check. O lock serializa checks concorrentes
+   do mesmo monitor (sem ele, 8 checks geravam 7 alertas — verificado por mutação);
+3. depois do commit, a entrega externa (Discord/Telegram/SMTP), fora de qualquer transação. Falha de entrega só deixa
+   `sent=false`; falhar ao marcar `sent=true` é só registrado. O aviso em tempo real (Redis pub/sub) é melhor esforço.
+Diferença entre os dois tipos de falha: **persistir** a intenção falha o check inteiro de forma recuperável (retry);
+**entregar** falha sem afetar nada e sem retry automático.
+
+### 13.3 Garantias e limites
+- Estado do monitor, incidente e intenção de alerta são atômicos; nenhum incidente é perdido por falha de gravação.
+- Sem incidentes/alertas duplicados por retry ou concorrência (um incidente aberto por monitor; transição vista uma vez).
+- Crash depois do commit e antes da entrega: tudo está gravado e o alerta fica `sent=false` (a entrega é *no máximo uma vez*;
+  não há reenvio automático).
+
+### 13.4 Propostas que exigem aprovação (NÃO implementadas)
+- Contador de tentativas e varredura de reenvio de alertas (`Alert.attempts`, `Alert.nextAttemptAt`), para entrega *pelo
+  menos uma vez* após crash ou falha transitória do canal.
+- Índice único parcial `Incident(endpointId) WHERE resolvedAt IS NULL`, para garantir no banco o que hoje o lock garante na
+  aplicação.
+- Outbox de agendamento (tabela de intenções de schedule) se a reconciliação periódica de 60 s não bastar.
+Todas exigem migration do Prisma.

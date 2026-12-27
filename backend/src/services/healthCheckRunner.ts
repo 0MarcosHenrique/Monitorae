@@ -1,7 +1,8 @@
 import { prisma } from '../lib/prisma'
 import { createRedisClient } from '../lib/redis'
 import { runHealthCheck } from './checker'
-import { createAndDispatchAlerts } from './alertNotifier'
+import { createAlertIntents, deliverAlertIntents, type AlertIntent } from './alertNotifier'
+import { logSafeError } from '../lib/safeLog'
 import { describeMonitor, sanitizeAlertText } from './alertMessages'
 
 const publisher = createRedisClient('publisher')
@@ -30,6 +31,16 @@ const publishStatusChange = async (endpointId: string, status: string) => {
 /** O check foi cancelado porque o lease do slot se perdeu: o resultado não é confiável e não deve virar DOWN nem alerta. */
 export class CheckDiscardedError extends Error {}
 
+type TransitionOutcome = { previousStatus: string | null; intents: AlertIntent[]; name: string } | null
+
+/**
+ * Um check, em três passos independentes (01C.7):
+ *  1. o `HealthCheck` é gravado sozinho: um resultado válido nunca é desfeito por falha de incidente, alerta ou entrega;
+ *  2. UMA transação (com lock da linha do monitor) grava o novo status, o incidente e a intenção de alerta: ou tudo, ou
+ *     nada. Se falhar, o status NÃO muda e a transição é detectada de novo no retry/próximo check. O lock serializa
+ *     checks concorrentes do mesmo monitor: só um deles enxerga a transição (sem incidente nem alerta duplicados);
+ *  3. depois do commit, a entrega externa (Discord/Telegram/SMTP), que pode falhar sem afetar nada acima.
+ */
 export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, signal?: AbortSignal) => {
   const result = await runHealthCheck({
     url: endpoint.url,
@@ -47,17 +58,14 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
 
   const existing = await prisma.endpoint.findUnique({
     where: { id: endpoint.id },
-    select: { currentStatus: true, isActive: true, name: true },
+    select: { isActive: true },
   })
 
   if (!existing || !existing.isActive) {
     return null
   }
 
-  const previousStatus = existing.currentStatus
   const newStatus = result.isUp ? 'UP' : 'DOWN'
-  const hasStatusChanged = previousStatus !== null && previousStatus !== newStatus
-
   const healthCheck = await prisma.healthCheck.create({
     data: {
       endpointId: endpoint.id,
@@ -69,72 +77,67 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
     },
   })
 
-  await prisma.endpoint.update({
-    where: { id: endpoint.id },
-    data: {
-      currentStatus: newStatus,
-      lastCheckedAt: new Date(),
-    },
-  })
+  const transition: TransitionOutcome = await prisma.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<{ currentStatus: string | null; isActive: boolean; name: string }[]>`SELECT "currentStatus", "isActive", "name" FROM "Endpoint" WHERE "id" = ${endpoint.id} FOR UPDATE`
+    const row = rows[0]
 
-  if (hasStatusChanged && newStatus === 'DOWN') {
-    const message = sanitizeAlertText(`Endpoint ${describeMonitor(existing.name, endpoint.url)} is DOWN. Error: ${result.errorMessage || result.statusCode}`)
+    if (!row || !row.isActive) {
+      return null
+    }
 
-    await createAndDispatchAlerts({
-      endpointId: endpoint.id,
-      type: 'DOWN',
-      message,
-    }, signal)
+    const previousStatus = row.currentStatus
+    const changed = previousStatus !== null && previousStatus !== newStatus
+    let intents: AlertIntent[] = []
 
-    await prisma.incident.create({
-      data: {
+    await tx.endpoint.update({ where: { id: endpoint.id }, data: { currentStatus: newStatus, lastCheckedAt: new Date() } })
+
+    if (changed && newStatus === 'DOWN') {
+      // No máximo um incidente aberto por monitor, mesmo que um retry reprocesse a transição.
+      const open = await tx.incident.findFirst({ where: { endpointId: endpoint.id, resolvedAt: null } })
+
+      if (!open) {
+        await tx.incident.create({ data: { endpointId: endpoint.id, startedAt: new Date(), errorCode: result.statusCode, errorMessage: result.errorMessage } })
+      }
+
+      intents = await createAlertIntents(tx, {
         endpointId: endpoint.id,
-        startedAt: new Date(),
-        errorCode: result.statusCode,
-        errorMessage: result.errorMessage,
-      },
-    })
-
-    await publishStatusChange(endpoint.id, newStatus)
-  }
-
-  if (hasStatusChanged && newStatus === 'UP') {
-    await createAndDispatchAlerts({
-      endpointId: endpoint.id,
-      type: 'UP_AGAIN',
-      message: sanitizeAlertText(`Endpoint ${describeMonitor(existing.name, endpoint.url)} recovered.`),
-    }, signal)
-
-    const lastIncident = await prisma.incident.findFirst({
-      where: {
-        endpointId: endpoint.id,
-        resolvedAt: null,
-      },
-      orderBy: {
-        startedAt: 'desc',
-      },
-    })
-
-    if (lastIncident) {
-      const resolvedAt = new Date()
-      const duration = Math.floor((resolvedAt.getTime() - lastIncident.startedAt.getTime()) / 1000)
-
-      await prisma.incident.update({
-        where: { id: lastIncident.id },
-        data: {
-          resolvedAt,
-          duration,
-        },
+        type: 'DOWN',
+        message: sanitizeAlertText(`Endpoint ${describeMonitor(row.name, endpoint.url)} is DOWN. Error: ${result.errorMessage || result.statusCode}`),
       })
     }
 
-    await publishStatusChange(endpoint.id, newStatus)
+    if (changed && newStatus === 'UP') {
+      intents = await createAlertIntents(tx, {
+        endpointId: endpoint.id,
+        type: 'UP_AGAIN',
+        message: sanitizeAlertText(`Endpoint ${describeMonitor(row.name, endpoint.url)} recovered.`),
+      })
+
+      const resolvedAt = new Date()
+
+      for (const incident of await tx.incident.findMany({ where: { endpointId: endpoint.id, resolvedAt: null } })) {
+        await tx.incident.update({ where: { id: incident.id }, data: { resolvedAt, duration: Math.floor((resolvedAt.getTime() - incident.startedAt.getTime()) / 1000) } })
+      }
+    }
+
+    return { previousStatus, intents, name: row.name }
+  })
+
+  if (!transition) {
+    return null
   }
+
+  if (transition.previousStatus !== null && transition.previousStatus !== newStatus) {
+    // O aviso em tempo real é melhor esforço: Redis fora do ar não pode falhar um check já consistente no banco.
+    await publishStatusChange(endpoint.id, newStatus).catch((error) => logSafeError('STATUS', error, { stage: 'publish' }))
+  }
+
+  await deliverAlertIntents(transition.intents, signal)
 
   return {
     healthCheck,
     result,
-    previousStatus,
+    previousStatus: transition.previousStatus,
     currentStatus: newStatus,
   }
 }

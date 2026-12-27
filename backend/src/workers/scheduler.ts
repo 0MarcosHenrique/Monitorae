@@ -1,6 +1,7 @@
 import { Endpoint } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { logSafeError } from '../lib/safeLog'
+import { LIMITS } from '../security/limits'
 import { HealthCheckJob, healthCheckQueue } from './healthCheckQueue'
 
 /**
@@ -70,13 +71,13 @@ const listLegacyKeys = async () => {
 }
 
 /** Calcula (sem alterar nada) o que falta para o Redis refletir os monitores ativos. */
-export const planSchedules = async (): Promise<ReconcilePlan> => {
+export const planSchedules = async ({ includeLegacy = true } = {}): Promise<ReconcilePlan> => {
   const endpoints = await prisma.endpoint.findMany({ where: { isActive: true }, select: { id: true, interval: true } })
   // Um agendamento removido durante a leitura pode vir `undefined`: é ignorado.
   const schedulers = (await healthCheckQueue.getJobSchedulers()).filter((scheduler) => scheduler?.key && isOwnScheduler(scheduler.key))
   const byId = new Map(schedulers.map((scheduler) => [scheduler.key, Number(scheduler.every)]))
   const activeIds = new Set(endpoints.map((endpoint) => schedulerId(endpoint.id)))
-  const plan: ReconcilePlan = { create: [], update: [], removeSchedulers: [], legacyKeys: await listLegacyKeys() }
+  const plan: ReconcilePlan = { create: [], update: [], removeSchedulers: [], legacyKeys: includeLegacy ? await listLegacyKeys() : [] }
 
   for (const endpoint of endpoints) {
     const every = byId.get(schedulerId(endpoint.id))
@@ -98,8 +99,8 @@ export const planSchedules = async (): Promise<ReconcilePlan> => {
  * `removeLegacy: true` (script `scripts/reconcile-schedules.ts --apply --remove-legacy`); outros tipos de job nunca.
  * Pode rodar em vários processos ao mesmo tempo: cada passo é um upsert/remove atômico por id.
  */
-export const reconcileSchedules = async ({ dryRun = false, removeLegacy = false } = {}): Promise<ReconcileResult> => {
-  const plan = await planSchedules()
+export const reconcileSchedules = async ({ dryRun = false, removeLegacy = false, includeLegacy = true } = {}): Promise<ReconcileResult> => {
+  const plan = await planSchedules({ includeLegacy: includeLegacy || removeLegacy })
 
   if (dryRun) {
     return { ...plan, applied: false, legacyRemoved: 0 }
@@ -135,4 +136,30 @@ export const scheduleHealthChecks = async () => {
     logSafeError('SCHEDULER', error)
     throw error
   }
+}
+
+/**
+ * Reconciliação periódica (01C.7): se o agendamento falhou depois de o monitor ser salvo (Redis fora do ar), ou uma
+ * exclusão não removeu o agendamento, a próxima rodada corrige sem depender de reiniciar o servidor. Cada rodada é
+ * idempotente e segura em vários processos; uma rodada que falha é registrada e a seguinte tenta de novo.
+ */
+export const startScheduleReconciler = (intervalMs: number = LIMITS.scheduleReconcileMs) => {
+  let running = false
+  const timer = setInterval(async () => {
+    if (running) return
+
+    running = true
+
+    try {
+      await reconcileSchedules({ includeLegacy: false })
+    } catch (error) {
+      logSafeError('SCHEDULER', error, { stage: 'periodic-reconcile' })
+    } finally {
+      running = false
+    }
+  }, intervalMs)
+
+  timer.unref()
+
+  return () => clearInterval(timer)
 }

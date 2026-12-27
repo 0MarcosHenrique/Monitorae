@@ -34,6 +34,8 @@ export const LIMITS = {
   workerSlotRenewMs: 10_000,
   /** Teto absoluto de posse de um slot: depois disso o lease não é mais renovado e a operação é abortada. */
   workerSlotMaxHoldMs: 180_000,
+  /** Reconciliação periódica entre monitores ativos e agendamentos (recupera falhas de agendamento após o commit). */
+  scheduleReconcileMs: 60_000,
   /** SMTP (alerta por e-mail): cada fase tem prazo e a entrega inteira tem um teto. */
   smtpConnectionTimeoutMs: 5_000,
   smtpGreetingTimeoutMs: 5_000,

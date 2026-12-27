@@ -4,15 +4,17 @@ import { config } from './config'
 import { buildApp } from './app'
 import { describeError } from './lib/safeLog'
 import './workers/healthCheckProcessor'
-import { scheduleHealthChecks } from './workers/scheduler'
+import { scheduleHealthChecks, startScheduleReconciler } from './workers/scheduler'
 
 const start = async () => {
+  let stopReconciler = () => undefined as void
   const server = await buildApp()
 
   const listeners = ['SIGINT', 'SIGTERM']
   listeners.forEach((signal) => {
     process.on(signal, async () => {
       console.log(`\nReceived ${signal}. Shutting down gracefully...`)
+      stopReconciler()
       await server.close()
       process.exit(0)
     })
@@ -23,6 +25,7 @@ const start = async () => {
     console.log(`Server is running on port ${config.port}`)
 
     await scheduleHealthChecks()
+    stopReconciler = startScheduleReconciler()
   } catch (err) {
     server.log.error(describeError(err), 'Failed to start server')
     process.exit(1)

@@ -12,12 +12,30 @@ import {
   updateEndpointSchema,
 } from '../validators/endpoint'
 
-const sendSuccess = (reply: FastifyReply, data: unknown, statusCode = 200) => {
+const sendSuccess = (reply: FastifyReply, data: unknown, statusCode = 200, meta?: { scheduling: 'pending' }) => {
   return reply.status(statusCode).send({
     success: true,
     data,
     error: null,
+    ...(meta ? { meta } : {}),
   })
+}
+
+/**
+ * O monitor já está salvo no banco quando o agendamento é feito (Postgres e Redis não têm transação em comum). Se o
+ * Redis falhar aqui, a alteração PERMANECE e a resposta diz a verdade: sucesso, com `meta.scheduling = "pending"`. A
+ * reconciliação periódica (e a do boot) aplica o agendamento depois, de forma idempotente; nada é duplicado nem apagado.
+ */
+const scheduleSafely = async (operation: () => Promise<unknown>, log: (error: unknown) => void) => {
+  try {
+    await operation()
+
+    return true
+  } catch (error) {
+    log(error)
+
+    return false
+  }
 }
 
 const sendError = (reply: FastifyReply, error: unknown, statusCode: number) => {
@@ -196,9 +214,9 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth, ma
         })
       })
 
-      await addEndpointJob(endpoint)
+      const scheduled = await scheduleSafely(() => addEndpointJob(endpoint), (error) => fastify.log.error(describeError(error), 'Scheduling failed after create; reconciliation will retry'))
 
-      return sendSuccess(reply, endpoint, 201)
+      return sendSuccess(reply, endpoint, 201, scheduled ? undefined : { scheduling: 'pending' })
     } catch (err) {
       if (err instanceof QuotaExceededError) {
         return sendError(reply, `Monitor limit reached (${LIMITS.maxActiveMonitorsPerUser} active monitors per account).`, 403)
@@ -241,9 +259,9 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth, ma
         return sendError(reply, 'Endpoint not found', 404)
       }
 
-      await addEndpointJob(updatedEndpoint)
+      const scheduled = await scheduleSafely(() => addEndpointJob(updatedEndpoint), (error) => fastify.log.error(describeError(error), 'Rescheduling failed after update; reconciliation will retry'))
 
-      return sendSuccess(reply, updatedEndpoint)
+      return sendSuccess(reply, updatedEndpoint, 200, scheduled ? undefined : { scheduling: 'pending' })
     } catch (err) {
       fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
@@ -269,7 +287,7 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth, ma
         return sendError(reply, 'Endpoint not found', 404)
       }
 
-      await removeEndpointJob(id)
+      await scheduleSafely(() => removeEndpointJob(id), (error) => fastify.log.error(describeError(error), 'Removing the schedule failed after delete; reconciliation will retry'))
 
       return sendSuccess(reply, { id, deleted: true })
     } catch (err) {
