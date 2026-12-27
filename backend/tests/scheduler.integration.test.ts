@@ -119,7 +119,12 @@ describe('REL-05: one valid schedule per monitor', { skip }, () => {
     // Redis indisponível na exclusão: o agendamento fica; o job seguinte o remove sozinho (autocorreção).
     const orphan = await t.prisma.endpoint.create({ data: { userId, name: 'orphan', url, expectedStatus: [200], interval: 300, timeout: 5000, isActive: false } })
 
-    await scheduler.addEndpointJob(orphan) // agendamento de um monitor já inativo (exclusão que não alcançou o Redis)
+    // 01C.9: addEndpointJob recusa agendar um monitor inativo (releitura após o upsert): nada fica agendado por ele.
+    await scheduler.addEndpointJob(orphan)
+    assert.equal((await own()).some((entry) => entry.key === `health-check-${orphan.id}`), false)
+
+    // O órfão de verdade (exclusão que não alcançou o Redis) é criado direto na fila, sem passar por essa guarda.
+    await queue.upsertJobScheduler(`health-check-${orphan.id}` as never, { every: 300_000, startDate: Date.now() + 300_000 }, { name: 'check' as never, data: { endpointId: orphan.id } })
     assert.equal((await own()).some((entry) => entry.key === `health-check-${orphan.id}`), true)
 
     // O job do agendamento chega ao worker (aqui entregue direto, como o BullMQ faria no horário).

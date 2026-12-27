@@ -162,7 +162,44 @@ const fakeEndpoint = {
   interval: 60,
 }
 
+const runPrisma = (args: string[], databaseUrl: string) => {
+  return new Promise<{ code: number | null; output: string }>((resolve) => {
+    const child = spawn(process.execPath, [require.resolve('prisma/build/index.js'), ...args], { cwd: backendDir, env: cleanEnv({ DATABASE_URL: databaseUrl }) })
+    let output = ''
+
+    child.stdout.on('data', (chunk) => (output += chunk))
+    child.stderr.on('data', (chunk) => (output += chunk))
+    child.on('close', (code) => resolve({ code, output }))
+  })
+}
+
+const scratchDatabaseUrl = () => `postgresql://testuser:${pgPassword}@127.0.0.1:${pgPort}/monitorae_scratch`
+
+/**
+ * 01C.9: o agendador só agenda monitores que existem e estão ativos (releitura após o upsert, como na API real). Estes testes
+ * exercitam o agendador real no Redis autenticado, então o monitor precisa estar gravado no Postgres descartável (as
+ * migrations são idempotentes; o teste "applies the migrations" abaixo continua valendo).
+ */
+const persistFakeEndpoint = async () => {
+  const migrated = await runPrisma(['migrate', 'deploy'], scratchDatabaseUrl())
+
+  assert.equal(migrated.code, 0, migrated.output)
+
+  const { prisma } = await import('../src/lib/prisma')
+  const user = await prisma.user.upsert({ where: { email: 'infra-scheduler@example.test' }, update: {}, create: { email: 'infra-scheduler@example.test', name: 'infra', slug: 'infra-scheduler' } })
+
+  await prisma.endpoint.upsert({
+    where: { id: fakeEndpoint.id },
+    update: { isActive: true, interval: fakeEndpoint.interval },
+    create: { id: fakeEndpoint.id, userId: user.id, name: 'infra scheduler', url: 'http://example.com/health', expectedStatus: [200], interval: fakeEndpoint.interval, timeout: 5000 },
+  })
+}
+
 describe('application Redis consumers use the authenticated configuration', { skip }, () => {
+  after(async () => {
+    await (await import('../src/lib/prisma')).prisma.$disconnect()
+  })
+
   before(() => {
     process.env.AUTH_TOKEN_SECRET = authSecret
     process.env.DATABASE_URL = `postgresql://testuser:${pgPassword}@127.0.0.1:${pgPort}/monitorae_scratch`
@@ -211,6 +248,7 @@ describe('application Redis consumers use the authenticated configuration', { sk
     const { addEndpointJob } = await import('../src/workers/scheduler')
     const { healthCheckQueue } = await import('../src/workers/healthCheckQueue')
 
+    await persistFakeEndpoint()
     await addEndpointJob(fakeEndpoint as never)
 
     const jobs = await healthCheckQueue.getRepeatableJobs()
@@ -228,6 +266,7 @@ describe('application Redis consumers use the authenticated configuration', { sk
     const { healthCheckQueue } = await import('../src/workers/healthCheckQueue')
 
     try {
+      await persistFakeEndpoint()
       await addEndpointJob(fakeEndpoint as never)
       assert.equal((await healthCheckQueue.getRepeatableJobs()).length, 1)
       await removeEndpointJob(fakeEndpoint.id)
@@ -239,17 +278,6 @@ describe('application Redis consumers use the authenticated configuration', { sk
 })
 
 describe('disposable PostgreSQL', { skip }, () => {
-  const runPrisma = (args: string[], databaseUrl: string) => {
-    return new Promise<{ code: number | null; output: string }>((resolve) => {
-      const child = spawn(process.execPath, [require.resolve('prisma/build/index.js'), ...args], { cwd: backendDir, env: cleanEnv({ DATABASE_URL: databaseUrl }) })
-      let output = ''
-
-      child.stdout.on('data', (chunk) => (output += chunk))
-      child.stderr.on('data', (chunk) => (output += chunk))
-      child.on('close', (code) => resolve({ code, output }))
-    })
-  }
-
   it('applies the migrations with the configured credentials', async () => {
     const result = await runPrisma(['migrate', 'deploy'], `postgresql://testuser:${pgPassword}@127.0.0.1:${pgPort}/monitorae_scratch`)
 

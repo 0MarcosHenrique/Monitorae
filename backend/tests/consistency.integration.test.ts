@@ -392,6 +392,97 @@ describe('F: scheduling after persisting', { skip }, () => {
     assert.equal(await schedulerFor(endpoint.id), null)
   })
 
+  /**
+   * 01C.9 — corrida confirmada na 01C.8: a exclusão (rota DELETE real) cai DEPOIS de a reconciliação ter lido o monitor
+   * como ativo e ANTES do upsert dele. O portão pausa o upsert só do monitor-alvo; os demais seguem normalmente.
+   */
+  const pauseUpsertOf = (endpointId: string) => {
+    const original = queue.upsertJobScheduler.bind(queue)
+    let reached!: () => void
+    let release!: () => void
+    const atTarget = new Promise<void>((resolve) => (reached = resolve))
+    const gate = new Promise<void>((resolve) => (release = resolve))
+
+    mock.method(queue, 'upsertJobScheduler', async (...args: Parameters<typeof original>) => {
+      if (String(args[0]).includes(endpointId)) {
+        reached()
+        await gate
+      }
+
+      return original(...args)
+    })
+
+    return { atTarget, release }
+  }
+  const pendingJobsOf = async (endpointId: string) => (await queue.getDelayed()).filter((job) => job.data.endpointId === endpointId).length
+
+  it('5b (01C.9): a monitor deleted through the API between the reconciliation read and its upsert does not keep a schedule or a pending job; other monitors are untouched', async () => {
+    const { tab, userId } = await t.register()
+    const victim = await monitor(userId, { interval: 91 })
+    const bystander = await monitor(userId, { interval: 92 })
+    const newcomer = await monitor(userId, { interval: 93 })
+
+    await scheduler.addEndpointJob(bystander)
+
+    const bystanderBefore = await schedulerFor(bystander.id)
+    const gate = pauseUpsertOf(victim.id)
+    const reconciling = scheduler.reconcileSchedules({ includeLegacy: false })
+
+    await gate.atTarget
+
+    const response = await tab.req('DELETE', `/api/endpoints/${victim.id}`)
+
+    assert.equal(response.statusCode, 200)
+    assert.equal(await schedulerFor(victim.id), null, 'the DELETE removed the schedule before the pending upsert')
+    gate.release()
+    await reconciling
+    mock.restoreAll()
+
+    assert.equal(await schedulerFor(victim.id), null, 'the late upsert must not leave a schedule behind')
+    assert.equal(await pendingJobsOf(victim.id), 0, 'nor the next job it generated')
+    assert.equal((await t.prisma.endpoint.findUniqueOrThrow({ where: { id: victim.id } })).isActive, false)
+    assert.equal(await t.prisma.healthCheck.count({ where: { endpointId: victim.id } }), 0)
+    assert.deepEqual([(await schedulerFor(bystander.id))?.every, await pendingJobsOf(bystander.id)], [bystanderBefore?.every, 1], 'another monitor schedule and job are untouched')
+    assert.ok(await schedulerFor(newcomer.id), 'active monitors reconciled in the same round are still scheduled')
+    assert.equal((await queue.getJobSchedulers()).filter((entry) => entry?.key === `health-check-${victim.id}`).length, 0)
+  })
+
+  it('5c (01C.9): the same race in addEndpointJob (PUT/POST racing a DELETE) leaves no schedule for the deleted monitor', async () => {
+    const { tab, userId } = await t.register()
+    const victim = await monitor(userId, { interval: 94 })
+    const gate = pauseUpsertOf(victim.id)
+    const adding = scheduler.addEndpointJob(victim)
+
+    await gate.atTarget
+    assert.equal((await tab.req('DELETE', `/api/endpoints/${victim.id}`)).statusCode, 200)
+    gate.release()
+    await adding
+    mock.restoreAll()
+
+    assert.equal(await schedulerFor(victim.id), null)
+    assert.equal(await pendingJobsOf(victim.id), 0)
+  })
+
+  it('5d (01C.9): a delete completing right after the upsert (the other ordering: the DELETE removal wins) leaves no schedule either', async () => {
+    const { tab, userId } = await t.register()
+    const victim = await monitor(userId, { interval: 95 })
+    const original = queue.upsertJobScheduler.bind(queue)
+
+    // A exclusão completa logo DEPOIS do upsert: a própria remoção do DELETE vem por último (a compensação cobre o 5b/5c).
+    mock.method(queue, 'upsertJobScheduler', async (...args: Parameters<typeof original>) => {
+      const result = await original(...args)
+
+      if (String(args[0]).includes(victim.id)) await tab.req('DELETE', `/api/endpoints/${victim.id}`)
+
+      return result
+    })
+    await scheduler.reconcileSchedules({ includeLegacy: false })
+    mock.restoreAll()
+
+    assert.equal(await schedulerFor(victim.id), null)
+    assert.equal(await pendingJobsOf(victim.id), 0)
+  })
+
   it('6: a job from a replaced schedule that reaches a worker while the interval is being changed is ignored', async () => {
     const { tab } = await t.register()
     const id = (await tab.req('POST', '/api/endpoints', { body: { name: 'f-race', url: 'https://api.example.com/health', interval: 120 } })).json().data.id

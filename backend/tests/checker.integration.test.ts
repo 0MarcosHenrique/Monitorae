@@ -130,6 +130,15 @@ describe('18. check executed by the BullMQ worker', { skip }, () => {
 
     return t.prisma.healthCheck.findFirstOrThrow({ where: { endpointId } })
   }
+  /**
+   * Desde a 01C.7 o HealthCheck é gravado sozinho e o status do monitor é atualizado numa SEGUNDA transação. Quem lê
+   * `currentStatus` logo depois de ver a linha do HealthCheck corre contra essa transação: espera-se o status final.
+   */
+  const statusAfterCheck = async (endpointId: string) => {
+    await waitUntilAsync(async () => (await t.prisma.endpoint.findUniqueOrThrow({ where: { id: endpointId } })).currentStatus !== null, 15_000)
+
+    return (await t.prisma.endpoint.findUniqueOrThrow({ where: { id: endpointId } })).currentStatus
+  }
   const waitUntilAsync = async (condition: () => Promise<boolean>, timeoutMs: number) => {
     const started = Date.now()
 
@@ -165,7 +174,7 @@ describe('18. check executed by the BullMQ worker', { skip }, () => {
     const stored = await resultFor(endpoint.id)
 
     assert.deepEqual([stored.isUp, stored.statusCode, stored.responseBody, stored.errorMessage], [true, 200, '{"ok":true}', null])
-    assert.equal((await t.prisma.endpoint.findUniqueOrThrow({ where: { id: endpoint.id } })).currentStatus, 'UP')
+    assert.equal(await statusAfterCheck(endpoint.id), 'UP')
   })
 
   it('processes a job whose stored URL is internal: DOWN with a sanitized error and no connection (production connector)', async () => {

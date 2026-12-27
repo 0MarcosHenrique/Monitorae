@@ -36,6 +36,14 @@ const until = async (condition: () => Promise<boolean>, timeoutMs: number, label
   }
 }
 const rows = (endpointId: string) => t.prisma.healthCheck.count({ where: { endpointId } })
+const slotsHeld = (userId: string) => t.raw.zcard(`monitorae:worker:slots:${userId}`)
+/**
+ * A linha do HealthCheck é gravada DENTRO do slot e o slot só é devolvido depois (no `finally`), então "a linha existe" não
+ * implica "o slot já foi liberado". Espera-se a condição final com prazo explícito; se o slot vazasse, o prazo estoura e o
+ * teste falha (ver SLOT_RELEASE_DEADLINE_MS: muito maior que a liberação real, muito menor que o lease de 30 s).
+ */
+const SLOT_RELEASE_DEADLINE_MS = 5000
+const untilSlotsReleased = (userId: string) => until(async () => (await slotsHeld(userId)) === 0, SLOT_RELEASE_DEADLINE_MS, `slots of ${userId} released`)
 const monitor = (userId: string, url: string, extra: Record<string, unknown> = {}) =>
   t.prisma.endpoint.create({ data: { userId, name: 'worker test', url, expectedStatus: [200], interval: 60, timeout: 8000, ...extra } })
 
@@ -100,8 +108,8 @@ describe('12. slow monitors do not starve other users', { skip }, () => {
 
     await until(async () => (await Promise.all(slowMonitors.map((endpoint) => rows(endpoint.id)))).every((count) => count === 1), 20_000, 'every slow monitor eventually checked')
     assert.ok(peak <= LIMITS.workerInFlightPerUser, `peak concurrent slow checks was ${peak}`)
-    assert.equal(await t.raw.zcard(`monitorae:worker:slots:${a.userId}`), 0)
-    assert.equal(await t.raw.zcard(`monitorae:worker:slots:${b.userId}`), 0)
+    await untilSlotsReleased(a.userId)
+    await untilSlotsReleased(b.userId)
 
     for (const endpoint of slowMonitors) {
       const check = await t.prisma.healthCheck.findFirstOrThrow({ where: { endpointId: endpoint.id } })
@@ -124,7 +132,7 @@ describe('12. slow monitors do not starve other users', { skip }, () => {
     const check = await t.prisma.healthCheck.findFirstOrThrow({ where: { endpointId: endpoint.id } })
 
     assert.deepEqual([check.isUp, check.errorMessage], [false, 'Timeout após 1000ms'])
-    assert.equal(await t.raw.zcard(`monitorae:worker:slots:${userId}`), 0)
+    await untilSlotsReleased(userId)
   })
 })
 

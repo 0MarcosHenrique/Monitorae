@@ -49,6 +49,28 @@ const upsertScheduler = async (endpoint: Pick<Endpoint, 'id' | 'interval'>) => {
   await healthCheckQueue.upsertJobScheduler(asBullId(schedulerId(endpoint.id)), { every, startDate: Date.now() + every }, { name: 'check' as const, data })
 }
 
+/**
+ * Upsert seguido de releitura (01C.9). O monitor pode ser excluído (soft delete: `isActive = false`) ENTRE a leitura que
+ * decidiu agendar e o upsert; sem isto o upsert recriaria o agendamento de um monitor já excluído.
+ *
+ * Por que a releitura fecha a corrida (sem lock distribuído): a exclusão faz (D1) gravar `isActive = false` e (D2) remover o
+ * agendamento. Seja (U) o upsert e (R) a releitura, com U antes de R.
+ *  - Se R ainda vê o monitor ativo, D1 acontece depois de R, logo D2 acontece depois de U e remove o agendamento.
+ *  - Se R vê o monitor inativo, a remoção compensatória abaixo o apaga.
+ * Só sobra janela se D2 falhar (Redis fora do ar): então o reconciliador periódico remove o agendamento órfão (<= 60 s) e,
+ * se o job disparar antes, o worker o descarta e remove o agendamento. Nenhum check é executado em monitor inativo.
+ * A remoção é só do agendamento DESTE monitor (e do próximo job que ele gerou); nada de outros monitores é tocado.
+ */
+const upsertSchedulerIfActive = async (endpoint: Pick<Endpoint, 'id' | 'interval'>) => {
+  await upsertScheduler(endpoint)
+
+  const current = await prisma.endpoint.findUnique({ where: { id: endpoint.id }, select: { isActive: true } })
+
+  if (!current?.isActive) {
+    await healthCheckQueue.removeJobScheduler(schedulerId(endpoint.id))
+  }
+}
+
 export const addEndpointJob = async (endpoint: Pick<Endpoint, 'id' | 'interval'>) => {
   const existing = await healthCheckQueue.getJobScheduler(schedulerId(endpoint.id))
 
@@ -57,7 +79,7 @@ export const addEndpointJob = async (endpoint: Pick<Endpoint, 'id' | 'interval'>
     return
   }
 
-  await upsertScheduler(endpoint)
+  await upsertSchedulerIfActive(endpoint)
 }
 
 export const removeEndpointJob = async (endpointId: string) => {
@@ -109,7 +131,7 @@ export const reconcileSchedules = async ({ dryRun = false, removeLegacy = false,
   const endpoints = await prisma.endpoint.findMany({ where: { id: { in: [...plan.create, ...plan.update] }, isActive: true }, select: { id: true, interval: true } })
 
   for (const endpoint of endpoints) {
-    await upsertScheduler(endpoint)
+    await upsertSchedulerIfActive(endpoint)
   }
 
   for (const key of plan.removeSchedulers) {

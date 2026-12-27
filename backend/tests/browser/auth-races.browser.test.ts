@@ -16,6 +16,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import { after, before, describe, it } from 'node:test'
 import Redis from 'ioredis'
 import ts from 'typescript'
@@ -35,10 +36,25 @@ const BROWSER_CANDIDATES = [
 const browserPath = BROWSER_CANDIDATES.find((p) => existsSync(p))
 const skip = (!dockerAvailable() && 'Docker daemon not available') || (!browserPath && 'no Chromium-based browser found (set MONITORAE_BROWSER)') || false
 
-const PAGE_PORT = 3101
-const PROXY_PORT = 3102
-const ORIGIN = `http://localhost:${PAGE_PORT}`
-const API = `http://localhost:${PROXY_PORT}`
+/**
+ * Portas: alocadas livres no `before` (nunca fixas), para que duas execuções da suíte ao mesmo tempo (ou um processo de
+ * terceiros ocupando 3101/3102) não colidam. ORIGIN/API são conhecidos só depois disso.
+ */
+let PAGE_PORT = 0
+let PROXY_PORT = 0
+let ORIGIN = ''
+let API = ''
+const reservePort = () =>
+  new Promise<number>((resolve, reject) => {
+    const probe = net.createServer()
+
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address() as net.AddressInfo
+
+      probe.close(() => resolve(port))
+    })
+  })
 const PASSWORD = 'correct horse battery'
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const sha = (value: string) => createHash('sha256').update(value).digest('hex')
@@ -118,6 +134,10 @@ let bob: { email: string; id: string }
 
 before(async () => {
   if (skip) return
+  PAGE_PORT = await reservePort()
+  PROXY_PORT = await reservePort()
+  ORIGIN = `http://localhost:${PAGE_PORT}`
+  API = `http://localhost:${PROXY_PORT}`
   infra = await startTestInfra()
   Object.assign(process.env, {
     NODE_ENV: 'test',

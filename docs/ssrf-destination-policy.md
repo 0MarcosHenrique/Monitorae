@@ -449,3 +449,39 @@ Diferença entre os dois tipos de falha: **persistir** a intenção falha o chec
   aplicação.
 - Outbox de agendamento (tabela de intenções de schedule) se a reconciliação periódica de 60 s não bastar.
 Todas exigem migration do Prisma.
+
+## 14. Ajustes finais de regressão (01C.9)
+
+### 14.1 Exclusão × reconciliação (corrida confirmada na 01C.8)
+- **Problema:** `reconcileSchedules` lia os monitores ativos e só depois fazia o upsert de cada agendamento. Uma exclusão
+  (soft delete: `isActive = false`, seguida de `removeJobScheduler`) que caísse entre a leitura e o upsert tinha o
+  agendamento recriado pelo upsert tardio. O efeito era limitado (o reconciliador periódico removia o órfão em até 60 s e
+  o worker descarta o job de monitor inativo), mas existia.
+- **Correção mínima:** `upsertSchedulerIfActive` (`workers/scheduler.ts`) faz o upsert, **relê** o monitor e, se estiver
+  inativo, remove o agendamento *daquele* monitor (e o próximo job que ele gerou). Vale para a reconciliação e para
+  `addEndpointJob` (POST/PUT). Sem lock distribuído, sem tocar nos demais monitores, jobs ou históricos.
+- **Por que fecha a corrida:** a exclusão faz (D1) gravar `isActive = false` e (D2) remover o agendamento; o upsert é (U) e a
+  releitura (R), com U antes de R. Se R ainda vê o monitor ativo, D1 vem depois de R, portanto D2 vem depois de U e remove
+  o agendamento. Se R o vê inativo, a remoção compensatória age. Idempotente: repetir não duplica nem recria.
+- **Janela residual (inevitável entre PostgreSQL e Redis, que não compartilham transação):** só existe se D2 falhar (Redis
+  indisponível durante a exclusão). Nesse caso o agendamento órfão permanece até o próximo ciclo do reconciliador (<= 60 s)
+  ou até o job disparar e o worker o descartar. Nenhum check roda em monitor inativo. É o comportamento já documentado em
+  13.1 e coberto pelo teste "DELETE when removing the schedule fails".
+- **Testes:** `consistency.integration` 5b (reconciliação), 5c (`addEndpointJob`) e 5d (outro ordenamento); 5b/5c falham sem
+  a releitura (verificado por mutação).
+- **Efeito colateral intencional:** `addEndpointJob` agora recusa agendar um monitor inexistente ou inativo. Dois testes que
+  dependiam do contrário foram ajustados, mantendo a intenção: `scheduler.integration` 13 cria o agendamento órfão direto
+  na fila (simulando uma exclusão que não alcançou o Redis) e `infra.integration` grava o monitor no Postgres descartável
+  antes de agendá-lo.
+
+### 14.2 Mensagem de agendamento pendente (frontend)
+`frontend/src/lib/endpointMessages.ts` decide a mensagem: normal ("Endpoint created and scheduled.") ou, com
+`meta.scheduling = "pending"`, que o monitor foi salvo e o sistema tentará agendar automaticamente. Não repete o POST, não
+apaga o monitor e não mostra falha. O contrato da API não mudou. Teste: `tests/frontend.endpointMessages.test.ts`.
+
+### 14.3 Estabilidade dos testes
+- Os testes que liam um efeito colateral logo após o primeiro sinal observável agora esperam a condição final, com prazo
+  explícito: liberação do slot (`worker.integration`) e `currentStatus` depois do `HealthCheck` (`checker.integration`;
+  desde a 01C.7 o status é gravado numa segunda transação).
+- O teste de navegador `auth-races.browser.test.ts` não usa mais as portas fixas 3101/3102: reserva portas livres no
+  `before`. Duas execuções da suíte ao mesmo tempo não colidem por porta.

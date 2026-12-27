@@ -3,6 +3,7 @@
 import { FormEvent, useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { apiFetch, emitEndpointsChanged, isStaleSessionError } from '@/lib/api'
+import { creationSuccessMessage } from '@/lib/endpointMessages'
 
 type SubmitState = {
   type: 'idle' | 'success' | 'error'
@@ -78,7 +79,7 @@ export function EndpointForm() {
         setExpectedStatus('200')
         setState({
           type: 'success',
-          message: 'Endpoint created and scheduled.',
+          message: creationSuccessMessage(body),
         })
         emitEndpointsChanged()
         router.refresh()
