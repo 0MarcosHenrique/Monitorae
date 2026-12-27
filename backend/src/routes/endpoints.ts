@@ -114,47 +114,55 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth, ma
         return sendError(reply, 'Invalid ID format', 400)
       }
 
-      const decision = await manualCheckLimiter(request.userId)
-
-      if (!decision.allowed) {
-        if (decision.reason === 'unavailable') {
-          return sendError(reply, 'Service temporarily unavailable', 503)
-        }
-
-        reply.header('Retry-After', String(decision.retryAfterSeconds))
-
-        return sendError(reply, `Too many manual checks. Try again in ${decision.retryAfterSeconds} seconds.`, 429)
-      }
-
+      // Capacidade reservada ANTES de qualquer await (JS é single-thread: a checagem e o incremento são atômicos) e
+      // devolvida uma única vez no finally. Sem isso, várias requisições passavam pela checagem antes de alguma incrementar.
       if (manualChecksInFlight >= LIMITS.manualChecksInFlight) {
         reply.header('Retry-After', '5')
 
         return sendError(reply, 'The server is busy running checks. Try again shortly.', 429)
       }
 
-      const endpoint = await prisma.endpoint.findFirst({
-        where: { id: result.data.id, userId: request.userId, isActive: true },
-      })
-
-      if (!endpoint) {
-        return sendError(reply, 'Endpoint not found', 404)
-      }
-
       manualChecksInFlight += 1
 
-      let processed: Awaited<ReturnType<typeof processEndpointHealthCheck>>
+      let reserved = true
+      const releaseReservation = () => {
+        if (reserved) {
+          reserved = false
+          manualChecksInFlight -= 1
+        }
+      }
 
       try {
-        processed = await processEndpointHealthCheck(endpoint)
+        const decision = await manualCheckLimiter(request.userId)
+
+        if (!decision.allowed) {
+          if (decision.reason === 'unavailable') {
+            return sendError(reply, 'Service temporarily unavailable', 503)
+          }
+
+          reply.header('Retry-After', String(decision.retryAfterSeconds))
+
+          return sendError(reply, `Too many manual checks. Try again in ${decision.retryAfterSeconds} seconds.`, 429)
+        }
+
+        const endpoint = await prisma.endpoint.findFirst({
+          where: { id: result.data.id, userId: request.userId, isActive: true },
+        })
+
+        if (!endpoint) {
+          return sendError(reply, 'Endpoint not found', 404)
+        }
+
+        const processed = await processEndpointHealthCheck(endpoint)
+
+        if (!processed) {
+          return sendError(reply, 'Endpoint not found', 404)
+        }
+
+        return sendSuccess(reply, processed, 201)
       } finally {
-        manualChecksInFlight -= 1
+        releaseReservation()
       }
-
-      if (!processed) {
-        return sendError(reply, 'Endpoint not found', 404)
-      }
-
-      return sendSuccess(reply, processed, 201)
     } catch (err) {
       fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)

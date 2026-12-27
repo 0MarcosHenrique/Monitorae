@@ -207,46 +207,35 @@ describe('application Redis consumers use the authenticated configuration', { sk
     }
   })
 
-  it('the real scheduler creates a repeatable job on the authenticated Redis', async () => {
+  it('the real scheduler creates ONE scheduler (repeatable job) on the authenticated Redis', async () => {
     const { addEndpointJob } = await import('../src/workers/scheduler')
+    const { healthCheckQueue } = await import('../src/workers/healthCheckQueue')
+
+    await addEndpointJob(fakeEndpoint as never)
+
+    const jobs = await healthCheckQueue.getRepeatableJobs()
+
+    assert.equal(jobs.length, 1)
+    assert.equal(jobs[0].every, '60000')
+
+    await healthCheckQueue.removeJobScheduler(jobs[0].key)
+  })
+
+  // REL-05 (corrigido no 01C.6): antes o teste era `todo`, porque removeEndpointJob() filtrava por `job.id`, que o BullMQ
+  // não devolve, e nunca removia nada.
+  it('removeEndpointJob removes the repeatable job', async () => {
+    const { addEndpointJob, removeEndpointJob } = await import('../src/workers/scheduler')
     const { healthCheckQueue } = await import('../src/workers/healthCheckQueue')
 
     try {
       await addEndpointJob(fakeEndpoint as never)
-
-      const jobs = await healthCheckQueue.getRepeatableJobs()
-
-      assert.equal(jobs.length, 1)
-      assert.equal(jobs[0].every, '60000')
-
-      await healthCheckQueue.removeRepeatableByKey(jobs[0].key)
+      assert.equal((await healthCheckQueue.getRepeatableJobs()).length, 1)
+      await removeEndpointJob(fakeEndpoint.id)
+      assert.equal((await healthCheckQueue.getRepeatableJobs()).length, 0)
     } finally {
       await healthCheckQueue.close()
     }
   })
-
-  // PREEXISTENTE, fora do escopo do 01A: getRepeatableJobs() do BullMQ instalado não devolve `id`,
-  // então removeEndpointJob() (que filtra por job.id) nunca encontra o job e não remove nada.
-  it(
-    'removeEndpointJob removes the repeatable job',
-    { todo: 'known pre-existing bug: scheduler.removeEndpointJob never matches (BullMQ returns no id)' },
-    async () => {
-      const { addEndpointJob, removeEndpointJob } = await import('../src/workers/scheduler')
-      const { healthCheckQueue } = await import('../src/workers/healthCheckQueue')
-
-      try {
-        await addEndpointJob(fakeEndpoint as never)
-        await removeEndpointJob(fakeEndpoint.id)
-        assert.equal((await healthCheckQueue.getRepeatableJobs()).length, 0)
-      } finally {
-        for (const job of await healthCheckQueue.getRepeatableJobs()) {
-          await healthCheckQueue.removeRepeatableByKey(job.key)
-        }
-
-        await healthCheckQueue.close()
-      }
-    },
-  )
 })
 
 describe('disposable PostgreSQL', { skip }, () => {

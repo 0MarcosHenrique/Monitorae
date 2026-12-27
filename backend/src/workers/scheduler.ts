@@ -1,44 +1,138 @@
 import { Endpoint } from '@prisma/client'
 import { prisma } from '../lib/prisma'
+import { logSafeError } from '../lib/safeLog'
 import { HealthCheckJob, healthCheckQueue } from './healthCheckQueue'
 
-export const scheduleHealthChecks = async () => {
-  const endpoints = await prisma.endpoint.findMany({
-    where: { isActive: true },
-  })
+/**
+ * Agendamento dos checks (01C.6, corrige o REL-05).
+ *
+ * Cada monitor tem UM Job Scheduler do BullMQ com id determinístico (`health-check-<endpointId>`). `upsertJobScheduler`
+ * é atômico no Redis e idempotente: criar, editar o intervalo ou reiniciar o servidor nunca deixa dois agendamentos do
+ * mesmo monitor (a chave do repeatable legado incluía o intervalo, então cada edição criava outro). Excluir remove o
+ * agendamento.
+ *
+ * Tipos de job na fila `health-checks` (ver docs/ssrf-destination-policy.md, seção 12):
+ *  - agendamento (scheduler): a "receita" que gera um job por intervalo; vive em `bull:health-checks:repeat`;
+ *  - job atrasado (delayed): a próxima execução já criada pelo agendamento, esperando seu horário;
+ *  - job ativo/em espera: execução em curso ou pronta para um worker;
+ *  - histórico: jobs concluídos/falhos, retidos por tempo/quantidade (removeOnComplete/removeOnFail).
+ * Repeatables LEGADOS (criados antes desta correção, chave = hash) são identificados por `name === 'check'` e chave que
+ * não começa com `health-check-`. O worker ignora os jobs gerados por eles; a remoção é uma etapa explícita.
+ */
+export const SCHEDULER_PREFIX = 'health-check-'
+export const schedulerId = (endpointId: string) => `${SCHEDULER_PREFIX}${endpointId}`
+/** O BullMQ tipa o id do agendamento com o tipo do nome do job; em runtime é só uma string. */
+const asBullId = (id: string) => id as unknown as 'check'
 
-  console.log(`[SCHEDULER] Scheduling ${endpoints.length} active endpoint jobs...`)
+const isOwnScheduler = (key: string) => key.startsWith(SCHEDULER_PREFIX)
 
-  for (const endpoint of endpoints) {
-    await addEndpointJob(endpoint)
-  }
+export type ReconcilePlan = {
+  create: string[]
+  update: string[]
+  removeSchedulers: string[]
+  /** Chaves de repeatables legados de health check (ainda não removidos). */
+  legacyKeys: string[]
 }
 
-export const addEndpointJob = async (endpoint: Endpoint) => {
-  const jobId = `health-check-${endpoint.id}`
-  const jobData: HealthCheckJob = { endpointId: endpoint.id }
+export type ReconcileResult = ReconcilePlan & { applied: boolean; legacyRemoved: number }
 
-  await removeEndpointJob(endpoint.id)
+/**
+ * Cria ou substitui o agendamento do monitor. `startDate` = agora + intervalo: SEM isso o BullMQ executa um job
+ * imediatamente a cada upsert, e criar/editar/apagar monitores em sequência viraria uma forma de gerar checks acima da
+ * frequência contratada. Assim, editar o intervalo só ADIA a próxima execução e nunca antecipa nenhuma.
+ */
+const upsertScheduler = async (endpoint: Pick<Endpoint, 'id' | 'interval'>) => {
+  const every = endpoint.interval * 1000
+  const data: HealthCheckJob = { endpointId: endpoint.id }
 
-  await healthCheckQueue.add('check', jobData, {
-    jobId,
-    repeat: {
-      every: endpoint.interval * 1000,
-    },
-  })
-
-  console.log(`[SCHEDULER] Job scheduled for endpoint ${endpoint.id}`)
+  await healthCheckQueue.upsertJobScheduler(asBullId(schedulerId(endpoint.id)), { every, startDate: Date.now() + every }, { name: 'check' as const, data })
 }
 
-export const removeEndpointJob = async (endpointId: string) => {
-  const jobId = `health-check-${endpointId}`
-  const repeatableJobs = await healthCheckQueue.getRepeatableJobs()
-  const jobToRemove = repeatableJobs.find((job) => job.id === jobId)
+export const addEndpointJob = async (endpoint: Pick<Endpoint, 'id' | 'interval'>) => {
+  const existing = await healthCheckQueue.getJobScheduler(schedulerId(endpoint.id))
 
-  if (!jobToRemove) {
+  // Sem mudança de intervalo: não reescreve (editar nome/URL não adia nem mexe no agendamento).
+  if (existing && existing.every === endpoint.interval * 1000) {
     return
   }
 
-  await healthCheckQueue.removeRepeatableByKey(jobToRemove.key)
-  console.log(`[SCHEDULER] Job removed for endpoint ${endpointId}`)
+  await upsertScheduler(endpoint)
+}
+
+export const removeEndpointJob = async (endpointId: string) => {
+  await healthCheckQueue.removeJobScheduler(schedulerId(endpointId))
+}
+
+const listLegacyKeys = async () => {
+  const repeatables = await healthCheckQueue.getRepeatableJobs()
+
+  return repeatables.filter((job) => job.name === 'check' && !isOwnScheduler(job.key)).map((job) => job.key)
+}
+
+/** Calcula (sem alterar nada) o que falta para o Redis refletir os monitores ativos. */
+export const planSchedules = async (): Promise<ReconcilePlan> => {
+  const endpoints = await prisma.endpoint.findMany({ where: { isActive: true }, select: { id: true, interval: true } })
+  // Um agendamento removido durante a leitura pode vir `undefined`: é ignorado.
+  const schedulers = (await healthCheckQueue.getJobSchedulers()).filter((scheduler) => scheduler?.key && isOwnScheduler(scheduler.key))
+  const byId = new Map(schedulers.map((scheduler) => [scheduler.key, Number(scheduler.every)]))
+  const activeIds = new Set(endpoints.map((endpoint) => schedulerId(endpoint.id)))
+  const plan: ReconcilePlan = { create: [], update: [], removeSchedulers: [], legacyKeys: await listLegacyKeys() }
+
+  for (const endpoint of endpoints) {
+    const every = byId.get(schedulerId(endpoint.id))
+
+    if (every === undefined) plan.create.push(endpoint.id)
+    else if (every !== endpoint.interval * 1000) plan.update.push(endpoint.id)
+  }
+
+  for (const key of byId.keys()) {
+    if (!activeIds.has(key)) plan.removeSchedulers.push(key)
+  }
+
+  return plan
+}
+
+/**
+ * Reconciliação idempotente. Por padrão é ADITIVA e só mexe nos agendamentos próprios (cria os que faltam, corrige
+ * intervalos, remove os de monitores inativos/inexistentes). Repeatables legados só são removidos com
+ * `removeLegacy: true` (script `scripts/reconcile-schedules.ts --apply --remove-legacy`); outros tipos de job nunca.
+ * Pode rodar em vários processos ao mesmo tempo: cada passo é um upsert/remove atômico por id.
+ */
+export const reconcileSchedules = async ({ dryRun = false, removeLegacy = false } = {}): Promise<ReconcileResult> => {
+  const plan = await planSchedules()
+
+  if (dryRun) {
+    return { ...plan, applied: false, legacyRemoved: 0 }
+  }
+
+  const endpoints = await prisma.endpoint.findMany({ where: { id: { in: [...plan.create, ...plan.update] }, isActive: true }, select: { id: true, interval: true } })
+
+  for (const endpoint of endpoints) {
+    await upsertScheduler(endpoint)
+  }
+
+  for (const key of plan.removeSchedulers) {
+    await healthCheckQueue.removeJobScheduler(key)
+  }
+
+  let legacyRemoved = 0
+
+  if (removeLegacy) {
+    for (const key of plan.legacyKeys) {
+      if (await healthCheckQueue.removeRepeatableByKey(key)) legacyRemoved += 1
+    }
+  }
+
+  return { ...plan, applied: true, legacyRemoved }
+}
+
+export const scheduleHealthChecks = async () => {
+  try {
+    const result = await reconcileSchedules()
+
+    console.log(`[SCHEDULER] Reconciled: ${result.create.length} created, ${result.update.length} updated, ${result.removeSchedulers.length} removed, ${result.legacyKeys.length} legacy repeatables left (inert)`)
+  } catch (error) {
+    logSafeError('SCHEDULER', error)
+    throw error
+  }
 }

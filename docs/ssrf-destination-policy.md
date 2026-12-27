@@ -337,3 +337,70 @@ A name with an answer for one family and a timeout/SERVFAIL/REFUSED for the othe
 - A worker killed mid-check leaves its per-user counter until the 60 s TTL expires.
 - Legacy monitors that violate the policy keep failing as DOWN at runtime until their owners fix them.
 - E-mail/SMTP and database/Redis traffic are outside this connector by design.
+
+
+## 12. Concorrência do worker, SMTP e agendamento (01C.6)
+
+Corrige os achados A–E da reprodução 01C.5.1. Nenhum limite de produto mudou (25 monitores, 30 s de intervalo mínimo,
+2 checks simultâneos por usuário, 10 checks manuais por minuto, 8 em andamento por processo).
+
+### 12.1 Slots por usuário com dono e lease (`workers/userSlots.ts`)
+- Um ZSET por usuário (`monitorae:worker:slots:<userId>`): membro = token único da execução, score = vencimento do lease
+  (relógio do Redis). Scripts Lua atômicos:
+  - **acquire**: remove leases vencidos, recusa se já há 2 válidos, senão grava o token. Uma tentativa **recusada não escreve
+    nada** (antes cada tentativa renovava o TTL da chave inteira, então um slot abandonado nunca expirava — achado A).
+  - **renew**: só renova se o token existe e não venceu; senão devolve 0 ("lease perdido").
+  - **release**: remove só o token da execução. Um job antigo nunca libera o slot de outro (achado B).
+- Lease de 30 s, renovado a cada 10 s enquanto o check realmente roda; teto absoluto de posse de 180 s.
+- **TTL não é exclusão mútua.** Se o lease se perde (renovação rejeitada, Redis inalcançável até o prazo local vencer ou teto
+  de posse), a operação recebe `AbortSignal` e é **abortada** (conexão encerrada, nada gravado como DOWN, sem alertas). O prazo
+  local é contado a partir do ENVIO da última renovação, então o aborto acontece antes de o Redis poder conceder o slot a
+  outra execução.
+- Estados: *ativo* (token no ZSET, score no futuro), *expirado* (score no passado: ignorado e removido no próximo acquire),
+  *de execução antiga* (token que não é mais o dono: release/renew devolvem 0 e não alteram nada).
+- Redis fora do ar: `acquire` falha (falha fechada; o BullMQ repete o job). Release que falha não vaza: o lease vence em ≤ 30 s.
+- Worker que morre: o slot some em ≤ 30 s (medido: 29,8 s a 30,1 s). Antes: indefinidamente.
+
+### 12.2 SMTP
+O nodemailer esperava até 2 min (conexão) e 10 min (socket). Agora: conexão 5 s, saudação 5 s, socket 8 s, DNS 5 s e prazo
+total de entrega de 15 s (`withDeadline`). Medido com servidor falso: sem saudação 5,5 s; saudação e silêncio 8,0 s; a
+conexão é encerrada pelo cliente. Falha de entrega não impede o `HealthCheck` (já gravado antes dos alertas). **Só timeouts
+reduzem o bloqueio de minutos para segundos, mas não o eliminam**: um SMTP lento continua ocupando um slot por até ~8–15 s por
+alerta. Se isso for um problema real, a solução é uma fila própria de entrega de alertas (mudança de arquitetura, proposta
+separada; não implementada).
+
+### 12.3 Agendamento (corrige REL-05)
+Tipos de job na fila `health-checks`:
+- **agendamento (Job Scheduler)**: a "receita"; um por monitor, id `health-check-<endpointId>`, em `bull:health-checks:repeat`;
+- **atrasado (delayed)**: a próxima execução já criada, esperando o horário;
+- **em espera/ativo**: pronto para um worker / em execução;
+- **histórico**: concluídos e falhos, podados por tempo e quantidade.
+
+Regras: `upsertJobScheduler` é atômico e idempotente (dois processos agendando o mesmo monitor deixam um agendamento);
+alterar o intervalo **substitui** o agendamento e só **adia** a próxima execução (`startDate = agora + intervalo`; sem isso o
+BullMQ executa um check imediato a cada upsert, o que permitia gerar checks acima da frequência contratada); editar nome/URL
+não reescreve nada; excluir remove o agendamento; um job de agendamento órfão (monitor inativo) se remove ao ser executado.
+O worker só executa jobs de agendamento do agendamento ATUAL e do intervalo vigente (`jobOrigin`): jobs de repeatables
+legados e de intervalos já substituídos são ignorados. Medido: 5 edições + 24 criações/exclusões + 1 monitor de 30 s → exatamente
+2 checks em 65 s (antes: 14 em 75 s e 144 execuções de jobs mortos).
+
+### 12.4 Migração dos repeatables legados
+Repeatables antigos (chave = hash, `name = check`) ficam **inertes** (o worker os ignora) e **não são apagados no boot**.
+A remoção é explícita:
+```
+npx tsx scripts/reconcile-schedules.ts                          # plano, somente leitura
+npx tsx scripts/reconcile-schedules.ts --apply                  # cria/corrige agendamentos (aditivo)
+npx tsx scripts/reconcile-schedules.ts --apply --remove-legacy  # remove só os legados de health check
+```
+O boot (`scheduleHealthChecks`) é aditivo: cria os agendamentos que faltam, corrige intervalos e remove agendamentos de
+monitores inativos; nunca remove legados nem outros tipos de job, nem histórico. Plano recomendado: dry-run, `--apply`,
+conferir, `--apply --remove-legacy`. Simulado em Redis descartável nos testes (`tests/scheduler.integration.test.ts`).
+
+### 12.5 Checks manuais
+A capacidade (8 por processo) é reservada antes de qualquer `await` e devolvida uma vez no `finally`. 20 e 40 requisições
+simultâneas: pico 8, restante 429 com `Retry-After`; o limite de 10/min por usuário (Redis) segue valendo.
+
+### 12.6 Riscos residuais
+Alertas inline no job (SMTP lento ainda custa segundos de slot); F (falha da fila após o commit) e G (falha de alerta após
+atualizar o status) seguem abertos, por decisão; alertas continuam globais do operador; a limpeza dos legados em Redis de
+desenvolvimento depende da execução manual do script.

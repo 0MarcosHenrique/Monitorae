@@ -2,9 +2,11 @@ import { DelayedError, Job, Worker } from 'bullmq'
 import { prisma } from '../lib/prisma'
 import { createRedisClient } from '../lib/redis'
 import { HealthCheckJob, redisConnection } from './healthCheckQueue'
-import { processEndpointHealthCheck } from '../services/healthCheckRunner'
+import { CheckDiscardedError, processEndpointHealthCheck } from '../services/healthCheckRunner'
 import { logSafeError, safeUrlLabel } from '../lib/safeLog'
 import { LIMITS } from '../security/limits'
+import { removeEndpointJob, schedulerId } from './scheduler'
+import { createUserSlots } from './userSlots'
 
 const log = {
   success: (msg: string) => console.log(`\x1b[32m[OK]\x1b[0m ${msg}`),
@@ -14,25 +16,18 @@ const log = {
 
 /**
  * Isolamento entre usuários: cada worker processa até `workerConcurrency` jobs ao mesmo tempo, mas um mesmo usuário
- * ocupa no máximo `workerInFlightPerUser` desses slots. O excesso é ADIADO (não descartado) por alguns segundos, de modo
- * que monitores lentos de um usuário não impedem os demais de serem checados. O contador fica no Redis (vale entre
- * workers) com validade curta: se um worker morrer no meio de um check, o contador se corrige sozinho.
+ * ocupa no máximo `workerInFlightPerUser` desses slots, em TODOS os workers. O excesso é ADIADO (não descartado) por
+ * alguns segundos. Os slots têm dono e lease individual (ver userSlots.ts): um worker que morre libera o slot sozinho
+ * quando o lease vence, tentativas negadas não prolongam nada e um job antigo nunca libera o slot de outro.
  */
 const limitsRedis = createRedisClient('worker-limits')
-const ACQUIRE = `
-local count = redis.call('INCR', KEYS[1])
-redis.call('PEXPIRE', KEYS[1], ARGV[1])
-return count
-`
-const RELEASE = `
-local count = redis.call('DECR', KEYS[1])
-if count <= 0 then redis.call('DEL', KEYS[1]) end
-return count
-`
-const SLOT_TTL_MS = 60_000
-const DEFER_MS = 2_000
+export const userSlots = createUserSlots(
+  limitsRedis,
+  { limit: LIMITS.workerInFlightPerUser, leaseMs: LIMITS.workerSlotLeaseMs, renewMs: LIMITS.workerSlotRenewMs, maxHoldMs: LIMITS.workerSlotMaxHoldMs },
+  (event, details) => log.warn(`[SLOTS] ${event}${details?.reason ? ` (${String(details.reason)})` : ''}`),
+)
 
-const slotKey = (userId: string) => `monitorae:worker:inflight:${userId}`
+const DEFER_MS = 2_000
 
 /** Tentativas atrasadas: um job que ficou parado muito além do seu intervalo é descartado em vez de rodar em rajada. */
 export const isStaleJob = (job: Pick<Job, 'timestamp' | 'processedOn' | 'opts'>, intervalSeconds: number, now = Date.now()) => {
@@ -42,11 +37,39 @@ export const isStaleJob = (job: Pick<Job, 'timestamp' | 'processedOn' | 'opts'>,
   return lagMs > Math.max(2 * intervalSeconds * 1000, 60_000)
 }
 
+/**
+ * Origem do job. Jobs sem `opts.repeat` (manuais/diretos) sempre rodam. Jobs de agendamento só rodam se vieram do
+ * agendamento ATUAL do monitor (id `repeat:health-check-<id>:<ts>`) e com o intervalo vigente: um job de repeatable
+ * legado ou de um intervalo já substituído não executa check (não há frequência extra por editar o intervalo).
+ */
+export const jobOrigin = (job: Pick<Job, 'id' | 'opts'>, endpointId: string, intervalSeconds: number): 'direct' | 'scheduled' | 'legacy' | 'superseded' => {
+  const repeat = job.opts?.repeat as { every?: number } | undefined
+
+  if (!repeat) return 'direct'
+  if (!String(job.id ?? '').startsWith(`repeat:${schedulerId(endpointId)}:`)) return 'legacy'
+  if (repeat.every !== undefined && repeat.every !== intervalSeconds * 1000) return 'superseded'
+
+  return 'scheduled'
+}
+
 export const processHealthCheckJob = async (job: Job<HealthCheckJob>, token?: string) => {
   const endpoint = await prisma.endpoint.findUnique({ where: { id: job.data.endpointId } })
 
   if (!endpoint || !endpoint.isActive) {
     log.warn(`Endpoint ${job.data.endpointId} does not exist or is inactive.`)
+
+    // Autocorreção: um agendamento órfão (ex.: a exclusão não conseguiu falar com o Redis) se remove sozinho.
+    if (job.opts?.repeat) {
+      await removeEndpointJob(job.data.endpointId).catch((error) => logSafeError('WORKER', error, { stage: 'remove-orphan-scheduler' }))
+    }
+
+    return
+  }
+
+  const origin = jobOrigin(job, endpoint.id, endpoint.interval)
+
+  if (origin === 'legacy' || origin === 'superseded') {
+    log.warn(`Skipping a ${origin} scheduled job (${safeUrlLabel(endpoint.url)})`)
     return
   }
 
@@ -55,35 +78,44 @@ export const processHealthCheckJob = async (job: Job<HealthCheckJob>, token?: st
     return
   }
 
-  const key = slotKey(endpoint.userId)
-  const inFlight = (await limitsRedis.eval(ACQUIRE, 1, key, SLOT_TTL_MS)) as number
+  const outcome = await userSlots.run(endpoint.userId, async (signal) => {
+    try {
+      return await processEndpointHealthCheck(endpoint, signal)
+    } catch (error) {
+      if (error instanceof CheckDiscardedError) {
+        return 'discarded' as const
+      }
 
-  if (inFlight > LIMITS.workerInFlightPerUser) {
-    await limitsRedis.eval(RELEASE, 1, key)
+      throw error
+    }
+  })
+
+  if (!outcome.acquired) {
     await job.moveToDelayed(Date.now() + DEFER_MS + Math.floor(Math.random() * 500), token)
 
     throw new DelayedError()
   }
 
-  try {
-    const processed = await processEndpointHealthCheck(endpoint)
+  const processed = outcome.value
 
-    if (!processed) {
-      log.warn(`Endpoint ${endpoint.id} does not exist or is inactive.`)
-      return
-    }
+  if (processed === 'discarded') {
+    log.warn(`Check discarded: slot lease lost (${safeUrlLabel(endpoint.url)})`)
+    return
+  }
 
-    if (processed.previousStatus && processed.previousStatus !== processed.currentStatus) {
-      log.warn(`Status changed from ${processed.previousStatus} to ${processed.currentStatus} (${safeUrlLabel(endpoint.url)})`)
-    }
+  if (!processed) {
+    log.warn(`Endpoint ${endpoint.id} does not exist or is inactive.`)
+    return
+  }
 
-    if (processed.result.isUp) {
-      log.success(`${safeUrlLabel(endpoint.url)} -> [${processed.result.statusCode}] ${processed.result.latency.toFixed(2)}ms`)
-    } else {
-      log.error(`${safeUrlLabel(endpoint.url)} -> [${processed.result.statusCode || 'FAILED'}] ${processed.result.errorMessage}`)
-    }
-  } finally {
-    await limitsRedis.eval(RELEASE, 1, key).catch((error) => logSafeError('WORKER', error, { stage: 'release-slot' }))
+  if (processed.previousStatus && processed.previousStatus !== processed.currentStatus) {
+    log.warn(`Status changed from ${processed.previousStatus} to ${processed.currentStatus} (${safeUrlLabel(endpoint.url)})`)
+  }
+
+  if (processed.result.isUp) {
+    log.success(`${safeUrlLabel(endpoint.url)} -> [${processed.result.statusCode}] ${processed.result.latency.toFixed(2)}ms`)
+  } else {
+    log.error(`${safeUrlLabel(endpoint.url)} -> [${processed.result.statusCode || 'FAILED'}] ${processed.result.errorMessage}`)
   }
 }
 

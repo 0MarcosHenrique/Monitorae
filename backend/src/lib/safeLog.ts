@@ -55,6 +55,10 @@ export const describeError = (error: unknown): SafeErrorInfo => {
     return { errorType: 'WebhookConfigError', category: 'internal', code: 'WEBHOOK_NOT_ALLOWED' }
   }
 
+  if (error instanceof Error && error.name === 'EmailDeliveryTimeoutError') {
+    return { errorType: 'EmailDeliveryTimeoutError', category: 'timeout', code: 'EMAIL_DEADLINE' }
+  }
+
   if (isAxiosError(error)) {
     const code = safeCode(error.code)
     const httpStatus = typeof error.response?.status === 'number' ? error.response.status : undefined

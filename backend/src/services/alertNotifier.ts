@@ -1,6 +1,7 @@
 import nodemailer from 'nodemailer'
 import { prisma } from '../lib/prisma'
 import { logSafeError, WebhookConfigError, WebhookResponseError } from '../lib/safeLog'
+import { LIMITS } from '../security/limits'
 import { outboundHttp } from '../security/outboundHttp'
 import { sanitizeAlertText } from './alertMessages'
 
@@ -39,12 +40,13 @@ const TELEGRAM_TOKEN = /^\d{3,20}:[A-Za-z0-9_-]{20,100}$/
 const TELEGRAM_CHAT = /^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,63})$/
 const ALERT_LIMITS = { deadlineMs: 10_000, connectTimeoutMs: 5_000, maxRedirects: 0, maxResponseBytes: 64 * 1024, maxDecodedBytes: 64 * 1024 } as const
 
-const postJson = async (url: string, payload: unknown) => {
+const postJson = async (url: string, payload: unknown, signal?: AbortSignal) => {
   const response = await outboundHttp.request({
     url,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    signal,
     followRedirects: false,
     limits: ALERT_LIMITS,
     onBodyLimit: 'truncate',
@@ -67,7 +69,7 @@ export const resolveDiscordWebhook = (raw: string): string | null => {
   }
 }
 
-const sendDiscordAlert = async (message: string) => {
+const sendDiscordAlert = async (message: string, signal?: AbortSignal) => {
   const webhookUrl = process.env.DISCORD_WEBHOOK_URL
 
   if (!webhookUrl) {
@@ -81,12 +83,12 @@ const sendDiscordAlert = async (message: string) => {
   }
 
   // allowed_mentions vazio: o nome de um monitor (texto do usuário) não pode disparar @everyone/@here nem menções.
-  await postJson(target, { content: sanitizeAlertText(message, 1900), allowed_mentions: { parse: [] } })
+  await postJson(target, { content: sanitizeAlertText(message, 1900), allowed_mentions: { parse: [] } }, signal)
 
   return true
 }
 
-const sendTelegramAlert = async (message: string) => {
+const sendTelegramAlert = async (message: string, signal?: AbortSignal) => {
   const token = process.env.TELEGRAM_BOT_TOKEN
   const chatId = process.env.TELEGRAM_CHAT_ID
 
@@ -98,12 +100,41 @@ const sendTelegramAlert = async (message: string) => {
     throw new WebhookConfigError()
   }
 
-  await postJson(`https://api.telegram.org/bot${token}/sendMessage`, { chat_id: chatId, text: sanitizeAlertText(message, 4000) })
+  await postJson(`https://api.telegram.org/bot${token}/sendMessage`, { chat_id: chatId, text: sanitizeAlertText(message, 4000) }, signal)
 
   return true
 }
 
-const sendEmailAlert = async (message: string) => {
+/** Falha de entrega por prazo (sem host, usuário nem texto do servidor). */
+export class EmailDeliveryTimeoutError extends Error {
+  constructor() {
+    super('Email delivery deadline exceeded')
+    this.name = 'EmailDeliveryTimeoutError'
+  }
+}
+
+/**
+ * Aguarda `work` por no máximo `ms` (ou até `signal` abortar). O nodemailer não é cancelável: quando o prazo vence, a
+ * promessa dele é ignorada e o socket é encerrado pelo timeout de inatividade (`smtpSocketTimeoutMs`), então nenhum
+ * recurso fica preso além de alguns segundos depois do prazo.
+ */
+export const withDeadline = <T>(work: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => finish(() => reject(new EmailDeliveryTimeoutError())), ms)
+    const onAbort = () => finish(() => reject(new EmailDeliveryTimeoutError()))
+    const finish = (settle: () => void) => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      settle()
+    }
+
+    if (signal?.aborted) return onAbort()
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+    work.then((value) => finish(() => resolve(value)), (error) => finish(() => reject(error)))
+  })
+
+const sendEmailAlert = async (message: string, signal?: AbortSignal) => {
   const host = process.env.SMTP_HOST
   const port = Number(process.env.SMTP_PORT || 587)
   const user = process.env.SMTP_USER
@@ -123,28 +154,41 @@ const sendEmailAlert = async (message: string) => {
       user,
       pass,
     },
+    // Sem estes prazos o nodemailer espera até 2 min (conexão) e 10 min (socket) e prende o slot do worker.
+    connectionTimeout: LIMITS.smtpConnectionTimeoutMs,
+    greetingTimeout: LIMITS.smtpGreetingTimeoutMs,
+    socketTimeout: LIMITS.smtpSocketTimeoutMs,
+    dnsTimeout: LIMITS.smtpConnectionTimeoutMs,
   })
 
-  await transporter.sendMail({
-    from,
-    to,
-    subject: 'Monitorae alert',
-    text: sanitizeAlertText(message),
-  })
+  try {
+    await withDeadline(
+      transporter.sendMail({
+        from,
+        to,
+        subject: 'Monitorae alert',
+        text: sanitizeAlertText(message),
+      }),
+      LIMITS.smtpDeliveryDeadlineMs,
+      signal,
+    )
+  } finally {
+    transporter.close()
+  }
 
   return true
 }
 
-const sendAlert = async (channel: AlertChannel, message: string) => {
+const sendAlert = async (channel: AlertChannel, message: string, signal?: AbortSignal) => {
   if (channel === 'DISCORD') {
-    return sendDiscordAlert(message)
+    return sendDiscordAlert(message, signal)
   }
 
   if (channel === 'TELEGRAM') {
-    return sendTelegramAlert(message)
+    return sendTelegramAlert(message, signal)
   }
 
-  return sendEmailAlert(message)
+  return sendEmailAlert(message, signal)
 }
 
 /**
@@ -152,16 +196,16 @@ const sendAlert = async (channel: AlertChannel, message: string) => {
  * (canal, categoria, código e status HTTP): o erro do axios carrega a URL do
  * webhook/bot (com token) e os headers, e nunca deve ir para o log.
  */
-export const deliverAlert = async (channel: AlertChannel, message: string): Promise<boolean> => {
+export const deliverAlert = async (channel: AlertChannel, message: string, signal?: AbortSignal): Promise<boolean> => {
   try {
-    return await sendAlert(channel, message)
+    return await sendAlert(channel, message, signal)
   } catch (error) {
     logSafeError('ALERT', error, { channel })
     return false
   }
 }
 
-export const createAndDispatchAlerts = async ({ endpointId, type, message }: AlertInput) => {
+export const createAndDispatchAlerts = async ({ endpointId, type, message }: AlertInput, signal?: AbortSignal) => {
   const configuredChannels = getConfiguredChannels()
   const channels = configuredChannels.length > 0 ? configuredChannels : ['EMAIL' as AlertChannel]
 
@@ -175,7 +219,7 @@ export const createAndDispatchAlerts = async ({ endpointId, type, message }: Ale
       },
     })
 
-    const sent = await deliverAlert(channel, message)
+    const sent = await deliverAlert(channel, message, signal)
 
     if (sent) {
       try {

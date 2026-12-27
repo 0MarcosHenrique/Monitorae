@@ -100,8 +100,8 @@ describe('12. slow monitors do not starve other users', { skip }, () => {
 
     await until(async () => (await Promise.all(slowMonitors.map((endpoint) => rows(endpoint.id)))).every((count) => count === 1), 20_000, 'every slow monitor eventually checked')
     assert.ok(peak <= LIMITS.workerInFlightPerUser, `peak concurrent slow checks was ${peak}`)
-    assert.equal(await t.raw.get(`monitorae:worker:inflight:${a.userId}`), null)
-    assert.equal(await t.raw.get(`monitorae:worker:inflight:${b.userId}`), null)
+    assert.equal(await t.raw.zcard(`monitorae:worker:slots:${a.userId}`), 0)
+    assert.equal(await t.raw.zcard(`monitorae:worker:slots:${b.userId}`), 0)
 
     for (const endpoint of slowMonitors) {
       const check = await t.prisma.healthCheck.findFirstOrThrow({ where: { endpointId: endpoint.id } })
@@ -124,7 +124,7 @@ describe('12. slow monitors do not starve other users', { skip }, () => {
     const check = await t.prisma.healthCheck.findFirstOrThrow({ where: { endpointId: endpoint.id } })
 
     assert.deepEqual([check.isUp, check.errorMessage], [false, 'Timeout após 1000ms'])
-    assert.equal(await t.raw.get(`monitorae:worker:inflight:${userId}`), null)
+    assert.equal(await t.raw.zcard(`monitorae:worker:slots:${userId}`), 0)
   })
 })
 

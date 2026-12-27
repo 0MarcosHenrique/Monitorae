@@ -27,7 +27,10 @@ const publishStatusChange = async (endpointId: string, status: string) => {
   }))
 }
 
-export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint) => {
+/** O check foi cancelado porque o lease do slot se perdeu: o resultado não é confiável e não deve virar DOWN nem alerta. */
+export class CheckDiscardedError extends Error {}
+
+export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, signal?: AbortSignal) => {
   const result = await runHealthCheck({
     url: endpoint.url,
     method: endpoint.method,
@@ -36,7 +39,11 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint) 
     timeout: endpoint.timeout,
     expectedStatus: endpoint.expectedStatus,
     expectedBodyContains: endpoint.expectedBodyContains || undefined,
-  })
+  }, signal)
+
+  if (signal?.aborted) {
+    throw new CheckDiscardedError()
+  }
 
   const existing = await prisma.endpoint.findUnique({
     where: { id: endpoint.id },
@@ -77,7 +84,7 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint) 
       endpointId: endpoint.id,
       type: 'DOWN',
       message,
-    })
+    }, signal)
 
     await prisma.incident.create({
       data: {
@@ -96,7 +103,7 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint) 
       endpointId: endpoint.id,
       type: 'UP_AGAIN',
       message: sanitizeAlertText(`Endpoint ${describeMonitor(existing.name, endpoint.url)} recovered.`),
-    })
+    }, signal)
 
     const lastIncident = await prisma.incident.findFirst({
       where: {

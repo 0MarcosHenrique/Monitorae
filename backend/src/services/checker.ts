@@ -142,7 +142,7 @@ const errorMessageFor = (code: OutboundErrorCode, timeout: number): string => {
   }
 }
 
-export const runHealthCheck = async (options: CheckerOptions): Promise<CheckerResult> => {
+export const runHealthCheck = async (options: CheckerOptions, signal?: AbortSignal): Promise<CheckerResult> => {
   const start = performance.now()
   let effectiveTimeout = options.timeout
 
@@ -167,6 +167,7 @@ export const runHealthCheck = async (options: CheckerOptions): Promise<CheckerRe
       method,
       headers,
       body,
+      signal,
       limits: hasTimeout ? { deadlineMs: effectiveTimeout } : undefined,
       onBodyLimit: 'truncate',
     })

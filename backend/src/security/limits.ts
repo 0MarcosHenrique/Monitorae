@@ -28,4 +28,15 @@ export const LIMITS = {
   workerConcurrency: 4,
   /** Checks do MESMO usuário em execução ao mesmo tempo (isolamento: um usuário não ocupa todos os slots). */
   workerInFlightPerUser: 2,
+  /** Lease de cada slot: expira sozinho se o dono parar de renovar (worker morto, travado ou sem Redis). */
+  workerSlotLeaseMs: 30_000,
+  /** Intervalo de renovação do lease enquanto o check realmente roda. */
+  workerSlotRenewMs: 10_000,
+  /** Teto absoluto de posse de um slot: depois disso o lease não é mais renovado e a operação é abortada. */
+  workerSlotMaxHoldMs: 180_000,
+  /** SMTP (alerta por e-mail): cada fase tem prazo e a entrega inteira tem um teto. */
+  smtpConnectionTimeoutMs: 5_000,
+  smtpGreetingTimeoutMs: 5_000,
+  smtpSocketTimeoutMs: 8_000,
+  smtpDeliveryDeadlineMs: 15_000,
 } as const
