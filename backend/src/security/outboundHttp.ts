@@ -12,6 +12,7 @@
  *  - nenhuma conexão é reaproveitada (sem Agent, `Connection: close`, um socket por salto);
  *  - proxies e variáveis de ambiente são irrelevantes: nós mesmos criamos o socket (e este arquivo não lê process.env);
  *  - redirects são manuais, revalidados e limitados; downgrade https→http e protocolos não-HTTP são recusados;
+ *  - ao mudar de ORIGEM (protocolo, hostname ou porta) num redirect, NENHUM header do usuário segue (só os do conector);
  *  - prazo TOTAL (DNS + conexão + TLS + redirects + leitura), limite de bytes na rede e depois de descomprimir;
  *  - erros são classes fixas e sanitizadas: nunca contêm IPs, portas, URL, headers ou mensagens do socket.
  *
@@ -232,10 +233,18 @@ export type OutboundHttp = {
 
 const MAX_HEADER_COUNT = 50
 const MAX_HEADER_VALUE = 8 * KIB
-/** Headers que nunca atravessam para outra origem num redirect (credenciais e afins). */
-const SENSITIVE_HEADER = /^(authorization|cookie|proxy-authorization)$|token|secret|api[-_]?key|auth|session|credential|password|signature/i
-
 const METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
+
+/**
+ * Headers que o PRÓPRIO conector controla (nenhum valor vem do usuário). São os únicos que atravessam para outra origem
+ * num redirect (SKY-01, 01C.10): `accept-encoding` é necessário para decodificar a resposta, e `user-agent`/`accept` são
+ * constantes. O `Host`, o `Connection` e o `Content-Length` são montados por salto em `executeHop`.
+ */
+const connectorHeaders = (): Record<string, string> => ({
+  'user-agent': 'Monitorae-HealthCheck/1.0',
+  accept: '*/*',
+  'accept-encoding': 'gzip, deflate, br',
+})
 
 const buildHeaders = (input: Record<string, string> | undefined): Record<string, string> => {
   const headers: Record<string, string> = {
@@ -271,6 +280,9 @@ const buildHeaders = (input: Record<string, string> | undefined): Record<string,
 }
 
 const originOf = (destination: DestinationAllowed): string => `${destination.protocol}//${destination.hostname}:${destination.port}`
+
+/** Mesma origem = mesmo protocolo, mesmo hostname e mesma porta (porta padrão explícita ou implícita é a mesma). */
+export const isSameOrigin = (a: DestinationAllowed, b: DestinationAllowed): boolean => originOf(a) === originOf(b)
 
 // ───────────────────────────── infraestrutura de rede ─────────────────────────────
 
@@ -748,8 +760,11 @@ export const createOutboundHttp = (deps: OutboundHttpDeps): OutboundHttp => {
             throw new OutboundHttpError('REDIRECT_DOWNGRADE', { hop: redirects })
           }
 
-          if (originOf(previous) !== originOf(destination)) {
-            headers = Object.fromEntries(Object.entries(headers).filter(([name]) => !SENSITIVE_HEADER.test(name)))
+          // Origem = protocolo + hostname + porta. Ao mudar de origem, NENHUM header fornecido pelo usuário segue: o conector
+          // recomeça dos seus próprios headers (sem lista de nomes "sensíveis", que sempre deixaria passar algum segredo
+          // com nome inesperado). `headers` é reatribuído, então um retorno posterior à origem inicial não restaura nada.
+          if (!isSameOrigin(previous, destination)) {
+            headers = connectorHeaders()
           }
         }
 

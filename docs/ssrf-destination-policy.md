@@ -174,7 +174,7 @@ Streaming stops and the socket is closed at the limit (tests: a server trying to
 
 - Always set by the connector: `Host`, `Connection: close`, `Accept-Encoding: gzip, deflate, br`, `Content-Length`; defaults `User-Agent: Monitorae-HealthCheck/1.0` and `Accept: */*` (user may override those two).
 - **Refused** (`HEADER_NOT_ALLOWED`): `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `TE`, `Upgrade`, `Trailer`, `Keep-Alive`, `Expect`, `Accept-Encoding`, `Content-Encoding`, `Proxy-*`, `Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`, `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method(-Override)`, `X-Method-Override`, `X-Envoy-*`, HTTP/2 pseudo-headers. Invalid names, CR/LF/NUL or non-Latin-1 values, duplicates (case-insensitive), >50 headers or >8 KiB values → `INVALID_REQUEST`.
-- **Authorization / Cookie / API-key style headers** are sent to the origin the user configured and to same-origin redirects. They are removed on any cross-origin hop (different scheme, host or port): `Authorization`, `Cookie`, `Proxy-Authorization` and any header whose name matches `token|secret|api-key|auth|session|credential|password|signature`. Other custom headers are kept.
+- **User-supplied headers** (Authorization, Cookie, API keys, any custom header) are sent to the origin the user configured and to same-origin redirects. On any cross-origin hop (different scheme, host or port) **all** of them are dropped and the connector rebuilds its own headers (see section 15; before 01C.10 this was a name blacklist that let custom headers through).
 - No cookie jar: `Set-Cookie` is returned to the caller but never stored or replayed.
 - Credentials never go in URLs (policy), and errors never contain URLs, headers, IPs or ports.
 - The public API and the persistence of headers are **unchanged** in this step.
@@ -241,7 +241,7 @@ Tests reach local servers by replacing `outboundHttp.request` with `mock.method(
 | Body always read | Yes: `responseBody` is stored for every check, so `readBody:false` was **not** adopted (it would change stored data). |
 | Large bodies | Before: fully buffered (150 MB measured in 01C.0). Now: reading stops at 1 MiB on the wire or after decompression, the socket is closed and the check keeps its status (`onBodyLimit: 'truncate'`); a big healthy page is not turned DOWN by size. The strict `error` mode remains the connector default. |
 | Timeout | Before: idle timeout (`timeout` ms between bytes). Now: **total deadline** of `timeout` ms (DNS to last byte), capped at 120 s. Message unchanged (`Timeout após Nms`). A slow-but-steady response that used to pass now times out at `timeout`. |
-| Redirects | Before: axios followed up to 5. Now: up to 3, each hop revalidated; HTTPS→HTTP refused; cross-origin drops credentials. |
+| Redirects | Before: axios followed up to 5. Now: up to 3, each hop revalidated; HTTPS→HTTP refused; cross-origin drops every user header (01C.10). |
 | GET with a body | Body is dropped (axios sent it). |
 | User headers | `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `Accept-Encoding`, `Proxy-*`, `X-Forwarded-*` etc. are refused (check DOWN, "Header não permitido…"). Monitors that configured them will start failing; this is intended (01C.2 §9.6). |
 | Error messages | Existing texts kept (`Timeout após Nms`, `DNS não resolveu`, `Erro de conexão`); new fixed texts for blocked destinations, redirects, TLS and oversized/invalid responses. None contains a URL, address, port, header or secret. |
@@ -485,3 +485,37 @@ apaga o monitor e não mostra falha. O contrato da API não mudou. Teste: `tests
   desde a 01C.7 o status é gravado numa segunda transação).
 - O teste de navegador `auth-races.browser.test.ts` não usa mais as portas fixas 3101/3102: reserva portas livres no
   `before`. Duas execuções da suíte ao mesmo tempo não colidem por porta.
+
+## 15. SKY-01: headers do usuário em redirects entre origens (01C.10)
+
+### 15.1 Problema (achado da revisão independente do PR #4)
+Ao mudar de origem num redirect, o conector removia apenas headers cujo **nome** casava com uma lista (`authorization`,
+`cookie`, `proxy-authorization` ou `token|secret|api-key|auth|session|credential|password|signature`). Qualquer header
+personalizado com outro nome (por exemplo `x-customer-key`, `x-hmac`, `x-trace-id`) seguia para o servidor de destino do
+redirect, que pode ser de terceiros. Os valores de `Accept` e `User-Agent` escolhidos pelo usuário também seguiam.
+
+**Reprodução (antes da correção)**, com dois servidores locais descartáveis e sentinelas fictícios, redirect 302 para outro
+hostname e para outra porta: chegaram ao segundo servidor `x-customer-key`, `x-hmac`, `x-trace-id`, `accept` e `user-agent`
+do usuário; só `authorization`, `cookie` e `x-custom-secret` tinham sido removidos.
+
+### 15.2 Política atual
+- **Origem** = protocolo + hostname + porta (`isSameOrigin`; porta padrão explícita ou implícita é a mesma).
+- **Mesma origem**: todos os headers do usuário são preservados.
+- **Origem diferente**: NENHUM header fornecido pelo usuário segue. O conector recomeça dos seus próprios headers:
+  `User-Agent: Monitorae-HealthCheck/1.0`, `Accept: */*` e `Accept-Encoding` (necessário para decodificar a resposta);
+  `Host`, `Connection` e (só com corpo) `Content-Length` são montados por salto. Nada vem da configuração do monitor.
+- Não há lista de nomes: um segredo com qualquer nome não atravessa.
+- A troca é permanente na cadeia: `headers` é reatribuído, então voltar depois à origem inicial **não restaura** o que foi
+  removido, e saltos seguintes dentro da nova origem também seguem sem headers do usuário.
+- Inalterado: downgrade HTTPS→HTTP recusado; 301/302+POST e 303 viram GET sem corpo; 307/308 mantêm método e corpo só na
+  mesma origem (outra origem: `REDIRECT_BODY_BLOCKED`); cada salto passa pela validação SSRF completa; limite de 3 redirects.
+
+### 15.3 Efeito para quem monitora
+Um monitor cuja API depende de um header personalizado **depois de um redirect para outra origem** deixa de enviá-lo (era
+o vazamento). O `Accept` padrão do checker (`application/json, text/plain, */*`) vira `*/*` nesse salto. Quem precisa do
+header deve apontar o monitor para a URL final. Isso é intencional.
+
+### 15.4 Testes
+`outboundHttp.test.ts`, bloco "redirect header policy (SKY-01)" (Authorization, Cookie, header com segredo, nomes
+inocentes, Accept/User-Agent, mesma origem, porta, hostname, protocolo, cadeia, retorno à origem inicial, destino privado,
+métodos e corpos, ausência de segredos em logs e erros) e o teste 9 reescrito. Contra o código antigo, 8 deles falham.

@@ -18,8 +18,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it, mock } from 'node:test'
 import zlib from 'node:zlib'
-import { BLOCKED_PORTS, validateResolvedAddresses } from '../src/security/destinationPolicy'
-import { createOutboundHttp, outboundHttp, OutboundHttpError, type OutboundErrorCode, type OutboundHttpDeps } from '../src/security/outboundHttp'
+import { BLOCKED_PORTS, validateDestinationUrl, validateResolvedAddresses } from '../src/security/destinationPolicy'
+import { createOutboundHttp, isSameOrigin, outboundHttp, OutboundHttpError, type OutboundErrorCode, type OutboundHttpDeps } from '../src/security/outboundHttp'
+import { runHealthCheck } from '../src/services/checker'
 
 // ───────────── infraestrutura de teste ─────────────
 
@@ -548,7 +549,7 @@ describe('outbound HTTP: redirects', () => {
     assert.equal(fx.hits.length, 2)
   })
 
-  it('9. sensitive headers are never sent to a different origin (host or port) but are kept on the same origin', async () => {
+  it('9. NO user header is sent to a different origin (host or port), only the connector ones; all of them are kept on the same origin', async () => {
     const target = await startServer((req, res) => ok(res, 'target'))
     const origin = await startServer((req, res, f) => {
       if (req.url === '/same') redirectTo(res, 302, '/final')
@@ -558,20 +559,19 @@ describe('outbound HTTP: redirects', () => {
     })
     const { client } = makeClient()
     const headers = {
-      authorization: 'Bearer SECRET-TOKEN', Cookie: 'sid=SECRET', 'x-api-key': 'SECRET', 'X-Auth-Token': 'SECRET', 'x-session-id': 'SECRET', 'x-trace': 'keep-me',
+      authorization: 'Bearer SECRET-TOKEN', Cookie: 'sid=SECRET', 'x-api-key': 'SECRET', 'X-Auth-Token': 'SECRET', 'x-session-id': 'SECRET', 'x-trace': 'was-kept-before-01C10',
     }
 
     await client.request({ url: `http://public.example.com:${origin.port}/same`, headers })
     assert.equal(origin.hits[1]?.headers.authorization, 'Bearer SECRET-TOKEN')
     assert.equal(origin.hits[1]?.headers.cookie, 'sid=SECRET')
+    assert.equal(origin.hits[1]?.headers['x-trace'], 'was-kept-before-01C10')
 
     await client.request({ url: `http://public.example.com:${origin.port}/host`, headers })
     await client.request({ url: `http://public.example.com:${origin.port}/port`, headers })
 
     for (const hit of target.hits) {
-      for (const name of ['authorization', 'cookie', 'x-api-key', 'x-auth-token', 'x-session-id']) assert.equal(hit.headers[name], undefined, name)
-
-      assert.equal(hit.headers['x-trace'], 'keep-me')
+      for (const name of ['authorization', 'cookie', 'x-api-key', 'x-auth-token', 'x-session-id', 'x-trace']) assert.equal(hit.headers[name], undefined, name)
     }
 
     assert.equal(target.hits.length, 2)
@@ -1000,3 +1000,237 @@ describe('outbound HTTP: structural guarantees (no production bypass)', () => {
   })
 })
 
+
+// ───────────── SKY-01 (01C.10): headers do usuário nunca mudam de origem ─────────────
+
+describe('outbound HTTP: redirect header policy (SKY-01)', () => {
+  /** Valores sentinela FICTÍCIOS; nenhum credencial real. */
+  const SENT: Record<string, string> = {
+    authorization: 'Bearer SENTINEL-AUTH-ONE',
+    cookie: 'sid=SENTINEL-COOKIE-TWO',
+    'x-custom-secret': 'SENTINEL-CUSTOM-THREE',
+    'x-customer-key': 'SENTINEL-KEY-FOUR',
+    'x-hmac': 'SENTINEL-HMAC-FIVE',
+    'x-trace-id': 'SENTINEL-TRACE-SIX',
+    'x-tenant': 'SENTINEL-TENANT-SEVEN',
+    accept: 'SENTINEL-ACCEPT-EIGHT',
+    'user-agent': 'SENTINEL-UA-NINE',
+  }
+  /** O que o conector envia sozinho (sem nenhum valor do usuário). */
+  const CONNECTOR_ONLY = ['accept', 'accept-encoding', 'connection', 'host', 'user-agent']
+  const hasSentinel = (hit: Hit) => Object.values(hit.headers).some((value) => String(value).includes('SENTINEL'))
+  const assertConnectorOnly = (hit: Hit | undefined, label: string) => {
+    assert.ok(hit, `${label}: no request reached the destination`)
+    assert.deepEqual(Object.keys(hit.headers).sort(), CONNECTOR_ONLY, `${label}: only connector headers`)
+    assert.equal(hit.headers['user-agent'], 'Monitorae-HealthCheck/1.0', label)
+    assert.equal(hit.headers.accept, '*/*', label)
+    assert.equal(hasSentinel(hit), false, `${label}: no sentinel value anywhere`)
+  }
+  const assertAllKept = (hit: Hit | undefined, label: string) => {
+    assert.ok(hit, label)
+
+    for (const [name, value] of Object.entries(SENT)) assert.equal(hit.headers[name], value, `${label}: ${name}`)
+  }
+  const toOtherOrigin = async (kind: 'host' | 'port', headers: Record<string, string> = SENT) => {
+    const target = await startServer((req, res) => ok(res, 'target'))
+    const origin = await startServer((req, res) => redirectTo(res, 302, `http://${kind === 'host' ? 'other' : 'public'}.example.com:${target.port}/x`))
+    const { client } = makeClient()
+
+    await client.request({ url: `http://public.example.com:${origin.port}/start`, headers })
+
+    return { target, origin }
+  }
+
+  it('1. Authorization does not cross origins', async () => {
+    const { target, origin } = await toOtherOrigin('host', { authorization: SENT.authorization })
+
+    assert.equal(origin.hits[0]?.headers.authorization, SENT.authorization, 'the first origin did receive it')
+    assertConnectorOnly(target.hits[0], 'authorization')
+  })
+
+  it('2. Cookie does not cross origins', async () => {
+    const { target } = await toOtherOrigin('host', { Cookie: SENT.cookie })
+
+    assertConnectorOnly(target.hits[0], 'cookie')
+  })
+
+  it('3. a custom header carrying a secret does not cross origins', async () => {
+    const { target } = await toOtherOrigin('host', { 'X-Custom-Secret': SENT['x-custom-secret'] })
+
+    assertConnectorOnly(target.hits[0], 'custom secret')
+  })
+
+  it('4. headers with innocent-looking names that carry a secret do not cross origins (no name blacklist)', async () => {
+    const { target } = await toOtherOrigin('host', { 'x-customer-key': SENT['x-customer-key'], 'x-hmac': SENT['x-hmac'], 'x-trace-id': SENT['x-trace-id'], 'x-tenant': SENT['x-tenant'], 'x-request-source': 'SENTINEL-ANY-TEN' })
+
+    assertConnectorOnly(target.hits[0], 'harmless names')
+  })
+
+  it('4b. user-supplied Accept / User-Agent do not cross either: the connector sets its own constants', async () => {
+    const { target, origin } = await toOtherOrigin('host', { accept: SENT.accept, 'user-agent': SENT['user-agent'] })
+
+    assert.equal(origin.hits[0]?.headers.accept, SENT.accept)
+    assertConnectorOnly(target.hits[0], 'accept/user-agent')
+  })
+
+  it('5. same-origin redirects keep every header, across several hops', async () => {
+    const origin = await startServer((req, res) => {
+      if (req.url === '/a') redirectTo(res, 302, '/b')
+      else if (req.url === '/b') redirectTo(res, 307, `http://public.example.com:${origin.port}/c`)
+      else ok(res)
+    })
+    const { client } = makeClient()
+
+    await client.request({ url: `http://public.example.com:${origin.port}/a`, headers: SENT })
+    assert.equal(origin.hits.length, 3)
+    origin.hits.forEach((hit, index) => assertAllKept(hit, `same-origin hop ${index}`))
+  })
+
+  it('6. a port change is a different origin', async () => {
+    const { target } = await toOtherOrigin('port')
+
+    assertConnectorOnly(target.hits[0], 'port change')
+  })
+
+  it('7. a hostname change is a different origin (same port, same machine)', async () => {
+    const origin = await startServer((req, res) => (req.url === '/start' ? redirectTo(res, 302, `http://other.example.com:${origin.port}/x`) : ok(res)))
+    const { client } = makeClient()
+
+    await client.request({ url: `http://public.example.com:${origin.port}/start`, headers: SENT })
+    assertAllKept(origin.hits[0], 'first hop')
+    assert.equal(origin.hits[1]?.headers.host, `other.example.com:${origin.port}`)
+    assertConnectorOnly(origin.hits[1], 'hostname change')
+  })
+
+  it('8. a protocol change is a different origin (HTTP → HTTPS), and the origin comparison counts protocol, hostname and port', { skip: tlsSkip }, async () => {
+    const secure = await startServer((req, res) => ok(res, 'secure'), { key: goodCert?.key, cert: goodCert?.cert })
+    const plain = await startServer((req, res) => redirectTo(res, 301, `https://public.example.com:${secure.port}/up`))
+    const { client } = makeClient(allLocal, { tls: { ca: goodCert?.cert } })
+
+    await client.request({ url: `http://public.example.com:${plain.port}/`, headers: SENT })
+    assertConnectorOnly(secure.hits[0], 'http → https')
+
+    const parse = (url: string) => {
+      const destination = validateDestinationUrl(url)
+
+      assert.ok(destination.allowed, url)
+
+      return destination
+    }
+
+    assert.equal(isSameOrigin(parse('http://a.example.com:8080/x'), parse('http://a.example.com:8080/y?q=1')), true)
+    assert.equal(isSameOrigin(parse('http://a.example.com:8080/'), parse('https://a.example.com:8080/')), false, 'protocol alone')
+    assert.equal(isSameOrigin(parse('http://a.example.com:8080/'), parse('http://b.example.com:8080/')), false, 'hostname alone')
+    assert.equal(isSameOrigin(parse('http://a.example.com:8080/'), parse('http://a.example.com:8081/')), false, 'port alone')
+    assert.equal(isSameOrigin(parse('http://a.example.com/'), parse('http://a.example.com:80/')), true, 'implicit default port')
+    assert.equal(isSameOrigin(parse('https://a.example.com/'), parse('https://A.Example.com:443/')), true, 'implicit default port, case-insensitive host')
+  })
+
+  it('9. a chain of redirects: same-origin hops keep headers until the first origin change; afterwards none, even on later same-origin hops', async () => {
+    const target = await startServer((req, res) => (req.url === '/c' ? redirectTo(res, 307, '/d') : ok(res)))
+    const origin = await startServer((req, res) => {
+      if (req.url === '/a') redirectTo(res, 302, '/b')
+      else redirectTo(res, 302, `http://other.example.com:${target.port}/c`)
+    })
+    const { client } = makeClient()
+    const response = await client.request({ url: `http://public.example.com:${origin.port}/a`, headers: SENT })
+
+    assert.equal(response.redirects, 3)
+    origin.hits.forEach((hit, index) => assertAllKept(hit, `origin hop ${index}`))
+    assert.equal(target.hits.length, 2)
+    target.hits.forEach((hit, index) => assertConnectorOnly(hit, `target hop ${index}`))
+  })
+
+  it('10. returning to the initial origin does not restore the removed headers', async () => {
+    const origin = await startServer((req, res) => (req.url === '/start' ? redirectTo(res, 302, `http://other.example.com:${target.port}/x`) : ok(res, 'back')))
+    const target = await startServer((req, res) => redirectTo(res, 302, `http://public.example.com:${origin.port}/final`))
+    const { client } = makeClient()
+    const response = await client.request({ url: `http://public.example.com:${origin.port}/start`, headers: SENT })
+
+    assert.equal(response.body.toString(), 'back')
+    assertAllKept(origin.hits[0], 'first visit')
+    assertConnectorOnly(target.hits[0], 'other origin')
+    assertConnectorOnly(origin.hits[1], 'back on the initial origin')
+  })
+
+  it('11. a redirect to a private destination is refused at every kind of target, sends nothing there and leaks nothing in the error', async () => {
+    const internal = await startServer((req, res) => ok(res, 'internal'))
+    const targets = [`http://127.0.0.1:${internal.port}/`, 'http://169.254.169.254/latest/meta-data/', 'http://[::1]/', `http://private.example.com:${internal.port}/`, 'http://localhost/']
+
+    for (const location of targets) {
+      const origin = await startServer((req, res) => redirectTo(res, 302, location))
+      const { client } = makeClient({ ...allLocal, 'private.example.com': ['10.0.0.5'] })
+      const error = await rejection(client.request({ url: `http://public.example.com:${origin.port}/`, headers: SENT }))
+
+      assert.ok(['REDIRECT_BLOCKED', 'DESTINATION_BLOCKED', 'DNS_BLOCKED'].includes(error.code), `${location}: ${error.code}`)
+
+      const everything = [String(error), error.message, error.stack ?? '', JSON.stringify(error)].join('\n')
+
+      assert.equal(everything.includes('SENTINEL'), false, location)
+    }
+
+    assert.equal(internal.hits.length, 0, 'nothing was ever sent to the private destination')
+  })
+
+  it('12. method and body rules are unchanged: 307 keeps method+body+headers on the same origin, is blocked across origins, and 301/302/303 become body-less GETs', async () => {
+    const other = await startServer((req, res) => ok(res))
+    const fx = await startServer((req, res) => {
+      const url = req.url ?? ''
+
+      if (url === '/307') redirectTo(res, 307, '/final')
+      else if (url === '/307/x') redirectTo(res, 307, `http://other.example.com:${other.port}/final`)
+      else if (url === '/302/x') redirectTo(res, 302, `http://other.example.com:${other.port}/final`)
+      else if (url === '/303') redirectTo(res, 303, '/final')
+      else ok(res)
+    })
+    const { client } = makeClient()
+    const base = `http://public.example.com:${fx.port}`
+    const headers = { ...SENT, 'content-type': 'application/json' }
+    const post = (suffix: string) => client.request({ url: `${base}${suffix}`, method: 'POST', body: '{"k":1}', headers })
+
+    await post('/307')
+    assert.deepEqual([fx.hits[1]?.method, fx.hits[1]?.body, fx.hits[1]?.headers['content-type'], fx.hits[1]?.headers['x-hmac']], ['POST', '{"k":1}', 'application/json', SENT['x-hmac']])
+
+    await expectCode(post('/307/x'), 'REDIRECT_BODY_BLOCKED')
+    assert.equal(other.hits.length, 0, 'body and headers never reached the other origin')
+
+    fx.hits.length = 0
+    await post('/303')
+    assert.deepEqual([fx.hits[1]?.method, fx.hits[1]?.body], ['GET', ''])
+    assert.equal(fx.hits[1]?.headers['x-hmac'], SENT['x-hmac'], '303 on the same origin keeps the headers')
+
+    await post('/302/x')
+    assert.equal(other.hits[0]?.method, 'GET')
+    assert.equal(other.hits[0]?.body, '')
+    assertConnectorOnly(other.hits[0], 'POST → GET across origins: no Content-Type, no Content-Length, nothing from the user')
+  })
+
+  it('13. no secret reaches logs or errors: connector errors and the full health-check flow (console output captured)', async () => {
+    const internal = await startServer((req, res) => ok(res, 'internal'))
+    const origin = await startServer((req, res) => redirectTo(res, 302, `http://127.0.0.1:${internal.port}/`))
+    const { client } = makeClient()
+    const writes: string[] = []
+    // Só os métodos de `console`: o executor de testes usa process.stdout/stderr para reportar eventos ao processo pai,
+    // então trocar `write` perderia resultados de outros testes (e poderia esconder uma falha).
+    const capture = (...args: unknown[]) => {
+      writes.push(args.map(String).join(' '))
+    }
+
+    mock.method(outboundHttp, 'request', client.request)
+
+    for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) mock.method(console, method, capture)
+
+    try {
+      const url = `http://public.example.com:${origin.port}/start`
+      const result = await runHealthCheck({ url, method: 'GET', headers: SENT, expectedStatus: [200], timeout: 5000 } as never)
+      const error = await rejection(client.request({ url, headers: SENT }))
+
+      writes.push(JSON.stringify(result), String(error), error.message, JSON.stringify(error))
+    } finally {
+      mock.restoreAll()
+    }
+
+    assert.equal(writes.join('\n').includes('SENTINEL'), false)
+    assert.equal(internal.hits.length, 0)
+  })
+})
