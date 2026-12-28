@@ -98,6 +98,5 @@ execução totalmente paralela deixava o teste de navegador `auth-races` (sensí
 - Lacuna de defesa em profundidade (não corrigida; exige nova migration, sujeita a aprovação): o trigger não
   protege `claimToken`, `claimedBy`, `claimExpiresAt`, `attemptStartedAt` e `maxAttempts` em atualizações
   `PROCESSING → PROCESSING`. As primitivas nunca fazem isso; só SQL manual/código futuro incorreto faria.
-- Migrations automáticas em dev: o backend do compose roda `prisma migrate deploy` a cada (re)início e todos
-  os serviços têm `restart: always` (voltam sozinhos quando o Docker Desktop sobe). Estratégia proposta na
-  resposta da auditoria; nada foi alterado em Docker/compose/scripts.
+- Migrations automáticas em dev: tratadas na 01C.12B-1.2 (ver `docs/migrations.md`): a inicialização só verifica o estado;
+  a aplicação é manual, confirmada e restrita a destinos de desenvolvimento.

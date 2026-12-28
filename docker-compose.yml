@@ -39,7 +39,9 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: monitorae-backend
-    restart: always
+    # Falha de inicialização (migration pendente, banco inacessível) para após 3 tentativas em vez de repetir para sempre.
+    # Efeito: depois de reiniciar o Docker Desktop o backend NÃO volta sozinho (rode `docker compose up -d`).
+    restart: on-failure:3
     ports:
       - "3001:3001"
     environment:
@@ -67,7 +69,28 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    command: sh -c "npm run prisma:generate && npm run prisma:deploy && npm run dev"
+    # A inicialização só VERIFICA o estado das migrations (db:check, somente leitura) e recusa iniciar se divergir.
+    # Aplicar migrations é um passo manual e explícito: serviço `migrate` abaixo (docs/migrations.md).
+    command: sh -c "npm run prisma:generate && npm run db:check && npm run dev"
+
+  # Aplicação MANUAL de migrations de desenvolvimento. Nunca sobe sozinho (profile) e nunca reinicia sozinho.
+  #   docker compose --profile migrate run --rm -e MIGRATE_CONFIRM=apply:postgres:5432/<banco> migrate
+  migrate:
+    profiles: ["migrate"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: "no"
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-monitorae}
+      - MIGRATE_ENV=development
+    volumes:
+      - ./backend:/usr/src/app
+      - /usr/src/app/node_modules
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["node", "scripts/migration-guard.js", "apply"]
 
   frontend:
     build:
