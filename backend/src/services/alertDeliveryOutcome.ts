@@ -151,7 +151,8 @@ export const smtpMessageId = (deliveryId: string, fromAddress: string): string =
 
 export const DELAY_MARKER_AFTER_MS = 2 * 60 * 1000
 
-export type DeliveryContext = { deliveryId: string; eventAt: Date; now?: Date }
+/** `earlierPending`: há uma entrega ANTERIOR do mesmo monitor e canal ainda não confirmada (pode chegar fora de ordem). */
+export type DeliveryContext = { deliveryId: string; eventAt: Date; now?: Date; earlierPending?: boolean }
 
 const utc = (date: Date): string => date.toISOString().replace(/\.\d{3}Z$/, 'Z')
 
@@ -159,11 +160,12 @@ const utc = (date: Date): string => date.toISOString().replace(/\.\d{3}Z$/, 'Z')
  * Rodapé do conteúdo: horário UTC do evento, referência da entrega e, se o envio ocorre mais de 2 minutos depois do
  * evento, o marcador de atraso. Sem URLs nem dados do usuário.
  */
-export const deliveryFooter = ({ deliveryId, eventAt, now = new Date() }: DeliveryContext): string => {
+export const deliveryFooter = ({ deliveryId, eventAt, now = new Date(), earlierPending }: DeliveryContext): string => {
   const lines = [`Evento: ${utc(eventAt)} UTC`, `Ref: ${deliveryRef(deliveryId)}`]
   const delayMs = now.getTime() - eventAt.getTime()
 
   if (delayMs > DELAY_MARKER_AFTER_MS) lines.push(`[ATRASO] enviado ${Math.round(delayMs / 60_000)} min depois do evento (${utc(now)} UTC)`)
+  if (earlierPending) lines.push('[ANTERIOR PENDENTE] há um alerta anterior deste monitor ainda não confirmado')
 
   return lines.join('\n')
 }

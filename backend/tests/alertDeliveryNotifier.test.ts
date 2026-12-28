@@ -435,9 +435,12 @@ describe('01C.12B-3 ARC-08/09: provider response semantics and Retry-After', () 
       [429, {}, '{"retry_after": 2.3}', 3],
       [429, {}, '{"ok":false,"parameters":{"retry_after":17}}', 17],
       [503, { 'retry-after': '3600' }, '', 3600],
-      [429, { 'retry-after': '3601' }, '', undefined],
+      [429, { 'retry-after': '3601' }, '', 3601], // aceito aqui; o teto de 1 h é da política de retry
+      [429, { 'retry-after': '86401' }, '', undefined],
       [429, { 'retry-after': '-5' }, '', undefined],
-      [429, { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }, '', undefined],
+      [429, { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }, '', 0], // HTTP-date já passada: tentar de novo agora
+      [429, { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 +0200' }, '', undefined],
+      [429, { 'retry-after': 'soon' }, '', undefined],
       [429, { 'retry-after': '1e9' }, '', undefined],
       [429, {}, '{"retry_after": "10"}', undefined],
       [429, {}, '{"retry_after": 1e12}', undefined],

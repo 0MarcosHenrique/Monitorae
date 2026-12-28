@@ -6,6 +6,8 @@ import type { AlertDeliveryConfig } from '../services/alertDeliveryConfig'
 import { setDeliverySignal } from '../services/alertDeliverySignal'
 import * as defaultStore from '../services/alertDeliveryStore'
 import { attemptDelivery } from '../services/alertNotifier'
+import { createRetryPolicy, type RetryPolicy } from '../services/alertRetryPolicy'
+import { verifyRequiredMigrations } from '../services/migrationRequirements'
 import { createAlertDeliveryQueue, type AlertDeliveryQueue } from './alertDeliveryQueue'
 import { createAlertDeliveryWorker, createDeliveryProcessor } from './alertDeliveryWorker'
 import { createAlertDispatcher, type AlertDispatcher } from './alertDispatcher'
@@ -29,6 +31,10 @@ export type RuntimeDeps = {
     createDispatcher?: (queue: AlertDeliveryQueue) => AlertDispatcher
   }
   store?: typeof defaultStore
+  /** Verificação de migrations (padrão: `verifyRequiredMigrations(prisma)`). Rejeitar = o runtime NÃO inicia (falha fechada). */
+  verifyMigrations?: () => Promise<void>
+  /** Política de retry (padrão: construída da configuração). RNG injetável nos testes. */
+  retryPolicy?: RetryPolicy
   attempt?: Parameters<typeof createDeliveryProcessor>[0]['attempt']
   now?: () => Date
 }
@@ -94,13 +100,19 @@ export const createAlertDeliveryRuntime = (deps: RuntimeDeps): AlertDeliveryRunt
     state = 'starting'
     startPromise = (async () => {
       try {
+        // Falha fechada: com migration pendente nada é criado (nem fila, nem worker, nem dispatcher) e nada é aplicado.
+        await (deps.verifyMigrations ?? (() => verifyRequiredMigrations(deps.prisma)))()
+
+        const retryPolicy = deps.retryPolicy ?? createRetryPolicy({ delaysMs: config.retryDelaysMs, jitter: config.retryJitter })
+
         queue = deps.factories?.createQueue?.() ?? createAlertDeliveryQueue({ connection: deps.connection })
 
         const processor = createDeliveryProcessor({
           prisma: deps.prisma,
           store,
           attempt: deps.attempt ?? attemptDelivery,
-          retryDelayMs: config.retryDelayMs,
+          retryPolicy,
+          infraRetryDelayMs: config.retryDelayMs,
           minLeaseToStartMs: config.minLeaseToStartMs,
           now: deps.now,
         })
@@ -115,6 +127,11 @@ export const createAlertDeliveryRuntime = (deps: RuntimeDeps): AlertDeliveryRunt
             intervalMs: config.dispatchIntervalMs,
             batchSize: config.batchSize,
             maxInFlight: config.maxInFlight,
+            maxPerUser: config.maxPerUser,
+            maxPerChannel: config.maxPerChannel,
+            pendingCeilingPerUser: config.pendingCeilingPerUser,
+            orderOverrunMs: config.orderOverrunMs,
+            retryPolicy,
             leaseMs: config.leaseMs,
             retryDelayMs: config.retryDelayMs,
             claimedBy: `dispatcher-${randomUUID().slice(0, 8)}`,

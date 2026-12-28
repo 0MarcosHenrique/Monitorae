@@ -55,11 +55,26 @@ const TELEGRAM_TOKEN = /^\d{3,20}:[A-Za-z0-9_-]{20,100}$/
 const TELEGRAM_CHAT = /^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,63})$/
 const ALERT_LIMITS = { deadlineMs: 10_000, connectTimeoutMs: 5_000, maxRedirects: 0, maxResponseBytes: 64 * 1024, maxDecodedBytes: 64 * 1024 } as const
 
-/** Espera sugerida pelo provedor, só se for um número finito entre 0 e 1 hora (header `Retry-After` em segundos, ou `retry_after` do corpo JSON). */
-export const MAX_RETRY_AFTER_SEC = 3600
-export const parseRetryAfter = (headerValue: unknown, bodyValue: unknown): number | undefined => {
+/**
+ * Espera sugerida pelo provedor: `Retry-After` em segundos inteiros OU em HTTP-date (IMF-fixdate, "GMT"), ou `retry_after` do
+ * corpo JSON (número). Só sai daqui um número FINITO entre 0 e 24 h (data no passado = 0); negativos, texto, formatos
+ * estranhos e exageros são descartados. A política de retry aplica o teto de 1 hora (MAX_RETRY_AFTER_MS). `nowMs` é injetável.
+ */
+export const MAX_RETRY_AFTER_SEC = 24 * 60 * 60
+const HTTP_DATE = /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/
+
+export const parseRetryAfter = (headerValue: unknown, bodyValue: unknown, nowMs: number = Date.now()): number | undefined => {
   const header = Array.isArray(headerValue) ? headerValue[0] : headerValue
-  const fromHeader = typeof header === 'string' && /^\d{1,6}$/.test(header.trim()) ? Number(header.trim()) : undefined
+  const trimmed = typeof header === 'string' ? header.trim() : ''
+  let fromHeader: number | undefined
+
+  if (/^\d{1,6}$/.test(trimmed)) fromHeader = Number(trimmed)
+  else if (HTTP_DATE.test(trimmed)) {
+    const at = Date.parse(trimmed)
+
+    if (Number.isFinite(at)) fromHeader = Math.max(0, Math.ceil((at - nowMs) / 1000))
+  }
+
   const fromBody = typeof bodyValue === 'number' && Number.isFinite(bodyValue) ? Math.ceil(bodyValue) : undefined
   const value = fromHeader ?? fromBody
 

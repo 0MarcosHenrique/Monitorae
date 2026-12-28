@@ -222,3 +222,43 @@ permanentes reais (HTTP 4xx, configuração inválida) continuam `FAILED`.
 
 **Códigos.** Entregas criadas já SKIPPED pelo runner usam `CHANNEL_NOT_CONFIGURED`; as finalizadas pelo worker usam
 `NOT_CONFIGURED`. **Rollback.** Recriar a função como na migration 20261229000000 (sem o ramo SKIPPED); linhas já SKIPPED seguem válidas.
+
+## 13. Retry, cotas, backpressure e ordenação (01C.12B-4)
+
+**Retry.** No máximo 6 tentativas EFETIVAS (`maxAttempts`). Depois de cada falha transitória ou desconhecida a espera nominal é
+30 s, 2 min, 8 min, 30 min e 2 h; a sexta falha esgota a entrega (`FAILED`, com o último código sanitizado, p.ex. `HTTP_503`;
+nunca há retry infinito). Jitter simétrico de ±15% (`ALERT_RETRY_JITTER`, mínimo 85% do nominal); `ALERT_RETRY_DELAYS_MS`
+substitui a curva. Relógio e RNG são injetáveis (`createRetryPolicy`). `PERMANENT` nunca é reenviado. `UNKNOWN` é reenviado com a
+marca `OUTCOME_UNKNOWN`: a mensagem pode ter saído, então **uma duplicação externa é possível** (mesma `Ref`/Message-ID). A
+recuperação de um claim iniciado e vencido usa a mesma curva (um jitter por ciclo de recuperação).
+
+**Retry-After.** O notificador captura só um número (segundos inteiros, HTTP-date em GMT ou `retry_after` do corpo), entre 0 e 24 h;
+a política o aplica como PISO da espera (só alonga o backoff) com teto de 1 h. Não consome nem devolve tentativas e nenhum header
+é persistido (o valor vira `nextAttemptAt`). Negativo, texto, outros formatos de data e exageros são ignorados.
+
+**Cotas** (claim serializado por `pg_advisory_xact_lock`, contagem + escolha + UPDATE na mesma transação curta, válido entre
+processos): 4 em PROCESSING globalmente (`ALERT_MAX_IN_FLIGHT`), 2 por usuário (`ALERT_MAX_PER_USER`), por canal
+`ALERT_MAX_PER_CHANNEL_{EMAIL,DISCORD,TELEGRAM}` (2/3/3). Candidatas intercaladas entre usuários (justiça). O `concurrency` do BullMQ
+(`ALERT_WORKER_CONCURRENCY`) é local ao processo e NÃO substitui as cotas.
+
+**Backpressure.** A criação da entrega nunca é bloqueada nem descartada (o runner e o health check ficam como estão). O usuário que
+atinge 1.000 PENDING (`ALERT_PENDING_CEILING_PER_USER`) é marcado como saturado: nada vira SKIPPED/CANCELLED por backlog, o
+dispatcher registra a saturação (no máximo 1 aviso/min, sem dados do usuário) e passa a dar a ele no máximo 1 slot em PROCESSING,
+para que um monitor em flapping não monopolize a capacidade. **Limitação:** isto protege os demais usuários, mas não reduz a
+ingestão (reduzi-la exigiria pausar health checks ou descartar eventos, o que não foi feito). Alternativa segura para a 12B-5, com
+aprovação: coalescer entregas PENDING de um mesmo monitor/canal supersedidas por um estado mais novo (preservando o histórico de
+alertas) e/ou alertar o dono do monitor.
+
+**Ordenação DOWN/UP** (mesmo monitor e canal). Uma entrega só é candidata se não houver entrega anterior (`seq` menor) em
+PENDING/PROCESSING; depois de 10 min desde a criação (`ALERT_ORDER_OVERRUN_MS`) ela pode ultrapassar. O DOWN nunca é descartado
+por idade: segue pendente e, ao ser enviado, leva `[ATRASO]` (>2 min). Uma mensagem enviada enquanto existe anterior não confirmada
+leva `[ANTERIOR PENDENTE]` (sem dados do monitor). `seq` (BIGSERIAL) sozinho NÃO é ordem de commit entre transações concorrentes
+(provado em teste); para o MESMO monitor ela coincide porque o runner executa `SELECT ... FOR UPDATE` no monitor antes de criar
+alerta e entrega, e a transação seguinte só insere depois do commit da anterior. Nenhuma migration foi necessária. Latência:
+o UP liberado só é reivindicado no próximo ciclo do dispatcher (<= `ALERT_DISPATCH_INTERVAL_MS`).
+
+**Migrations.** `start()` do runtime durável verifica em `_prisma_migrations` (somente leitura) as migrations exigidas
+(`REQUIRED_DURABLE_MIGRATIONS`). Pendente, ou banco/tabela inacessível: falha fechada, sem fila/worker/dispatcher, sem aplicar nada;
+o servidor encerra (o modo `inline`, padrão, não faz esta verificação).
+
+**Ativação e rollback.** Inalterados (seção 11): `ALERT_DELIVERY_MODE=durable` é opt-in, e `inline` continua sendo o padrão.

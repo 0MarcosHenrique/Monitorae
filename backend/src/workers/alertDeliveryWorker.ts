@@ -4,6 +4,7 @@ import { logSafeError } from '../lib/safeLog'
 import type { DeliveryOutcome } from '../services/alertDeliveryOutcome'
 import type * as StoreModule from '../services/alertDeliveryStore'
 import { isChannelConfigured, type AlertChannel } from '../services/alertNotifier'
+import { createRetryPolicy, type RetryPolicy } from '../services/alertRetryPolicy'
 import { ALERT_DELIVERY_QUEUE } from './alertDeliveryQueue'
 
 /**
@@ -16,14 +17,18 @@ import { ALERT_DELIVERY_QUEUE } from './alertDeliveryQueue'
  *  - o processador nunca lança: qualquer falha é registrada só com dados seguros e a linha segue o ciclo de lease/recuperação.
  */
 type Store = Pick<typeof StoreModule, 'loadDeliveryForWorker' | 'beginAttempt' | 'completeSent' | 'completeRetry' | 'completeFailed' | 'completeSkipped' | 'releaseUnstarted' | 'cancelUnstartedForEndpoint'>
-type Attempt = (channel: AlertChannel, message: string, options: { signal?: AbortSignal; delivery?: { deliveryId: string; eventAt: Date; now?: Date } }) => Promise<DeliveryOutcome>
+type Attempt = (channel: AlertChannel, message: string, options: { signal?: AbortSignal; delivery?: { deliveryId: string; eventAt: Date; now?: Date; earlierPending?: boolean } }) => Promise<DeliveryOutcome>
 
 export type ProcessorDeps = {
   prisma: Pick<PrismaClient, '$queryRaw' | '$transaction'>
   store: Store
   attempt: Attempt
-  /** Intervalo básico entre retries (a política exponencial é do 12B-4). */
-  retryDelayMs: number
+  /** Política de retry (backoff exponencial com jitter + Retry-After). Padrão: `createRetryPolicy()`. */
+  retryPolicy?: RetryPolicy
+  /** Espera FIXA para qualquer retry (testes/compatibilidade); quando presente substitui a política. */
+  retryDelayMs?: number
+  /** Espera após falha de infraestrutura antes de iniciar (lease curto). Padrão: `retryDelayMs` ou 30 s. */
+  infraRetryDelayMs?: number
   /** Lease mínimo exigido para iniciar: precisa cobrir o prazo do provedor. */
   minLeaseToStartMs: number
   /** Configuração efetiva do canal (padrão: `isChannelConfigured`; injetável para testar a corrida de configuração). */
@@ -44,6 +49,7 @@ export type ProcessResult =
   | 'SKIPPED_NOT_CONFIGURED'
   | 'RETRY'
   | 'UNKNOWN_RETRY'
+  | 'EXHAUSTED'
   | 'FINALIZE_REFUSED'
   | 'ERROR'
 
@@ -62,7 +68,11 @@ export const parseJobPayload = (data: unknown): { deliveryId: string; claimToken
 export const createDeliveryProcessor = (deps: ProcessorDeps) => {
   const { prisma, store, attempt } = deps
   const clock = () => deps.now?.()
-  const retryAt = () => new Date((clock() ?? new Date()).getTime() + deps.retryDelayMs)
+  const policy = deps.retryPolicy ?? createRetryPolicy()
+  const at = (ms: number) => new Date((clock() ?? new Date()).getTime() + ms)
+  const infraRetryAt = () => at(deps.infraRetryDelayMs ?? deps.retryDelayMs ?? 30_000)
+  /** Retry de um resultado: o intervalo depende de quantas tentativas efetivas já foram contadas. */
+  const retryAt = (attempts: number, retryAfterSec?: number) => at(deps.retryDelayMs ?? policy({ attempts, retryAfterSec }))
 
   return async (data: unknown, signal?: AbortSignal): Promise<ProcessResult> => {
     const payload = parseJobPayload(data)
@@ -89,7 +99,7 @@ export const createDeliveryProcessor = (deps: ProcessorDeps) => {
 
       // Lease curto demais para cobrir o prazo do provedor: devolve a reserva sem gastar tentativa efetiva.
       if (loaded.leaseRemainingMs === null || loaded.leaseRemainingMs < deps.minLeaseToStartMs) {
-        await store.releaseUnstarted(prisma, { id: deliveryId, claimToken, errorCode: 'LEASE_TOO_SHORT', retryAt: retryAt(), now: clock() })
+        await store.releaseUnstarted(prisma, { id: deliveryId, claimToken, errorCode: 'LEASE_TOO_SHORT', retryAt: infraRetryAt(), now: clock() })
 
         return 'LEASE_TOO_SHORT'
       }
@@ -106,9 +116,9 @@ export const createDeliveryProcessor = (deps: ProcessorDeps) => {
 
       if (!started) return 'NOT_STARTED'
 
-      const outcome = await attempt(delivery.channel, loaded.message, { signal, delivery: { deliveryId, eventAt: loaded.eventAt, now: clock() } })
+      const outcome = await attempt(delivery.channel, loaded.message, { signal, delivery: { deliveryId, eventAt: loaded.eventAt, now: clock(), earlierPending: loaded.earlierUnconfirmed } })
 
-      return await finalize(deps, deliveryId, claimToken, outcome, retryAt())
+      return await finalize(deps, deliveryId, claimToken, started.attempts, outcome, retryAt)
     } catch (error) {
       // Nunca propaga: a linha continua em PROCESSING e o lease/recuperação a resolve (UNKNOWN se já tinha começado).
       logSafeError('ALERT_WORKER', error, { stage: 'process' })
@@ -118,7 +128,7 @@ export const createDeliveryProcessor = (deps: ProcessorDeps) => {
   }
 }
 
-const finalize = async (deps: ProcessorDeps, id: string, claimToken: string, outcome: DeliveryOutcome, retryAt: Date): Promise<ProcessResult> => {
+const finalize = async (deps: ProcessorDeps, id: string, claimToken: string, attempts: number, outcome: DeliveryOutcome, retryAtFor: (attempts: number, retryAfterSec?: number) => Date): Promise<ProcessResult> => {
   const { prisma, store } = deps
   const now = deps.now?.()
 
@@ -131,11 +141,20 @@ const finalize = async (deps: ProcessorDeps, id: string, claimToken: string, out
       // Corrida rara: a configuração sumiu DEPOIS da checagem e da `beginAttempt`. A tentativa já está contada e uma tentativa
       // iniciada não pode ser SKIPPED (trigger), então termina FAILED/NOT_CONFIGURED. O caso normal é tratado antes de começar.
       return (await store.completeFailed(prisma, { id, claimToken, errorCode: 'NOT_CONFIGURED', now })) ? 'SKIPPED_NOT_CONFIGURED' : 'FINALIZE_REFUSED'
-    case 'TRANSIENT':
-      return (await store.completeRetry(prisma, { id, claimToken, errorCode: outcome.code, httpStatus: outcome.httpStatus, retryAt, now })) ? 'RETRY' : 'FINALIZE_REFUSED'
-    case 'UNKNOWN':
-      // Resultado desconhecido: a mensagem PODE ter saído. Reagenda com a marca explícita (a tentativa já foi contada).
-      return (await store.completeRetry(prisma, { id, claimToken, errorCode: 'OUTCOME_UNKNOWN', retryAt, now })) ? 'UNKNOWN_RETRY' : 'FINALIZE_REFUSED'
+    case 'TRANSIENT': {
+      // Backoff exponencial com jitter; Retry-After sanitizado só alonga. Esgotadas as tentativas, completeRetry grava FAILED
+      // (o código sanitizado do último erro fica como motivo).
+      const row = await store.completeRetry(prisma, { id, claimToken, errorCode: outcome.code, httpStatus: outcome.httpStatus, retryAt: retryAtFor(attempts, outcome.retryAfterSec), now })
+
+      return row ? (row.status === 'FAILED' ? 'EXHAUSTED' : 'RETRY') : 'FINALIZE_REFUSED'
+    }
+    case 'UNKNOWN': {
+      // Resultado desconhecido: a mensagem PODE ter saído. Reagenda com a marca explícita (a tentativa já foi contada). O retry pode
+      // duplicar a mensagem externa (mesma Ref/Message-ID): risco documentado.
+      const row = await store.completeRetry(prisma, { id, claimToken, errorCode: 'OUTCOME_UNKNOWN', retryAt: retryAtFor(attempts), now })
+
+      return row ? (row.status === 'FAILED' ? 'EXHAUSTED' : 'UNKNOWN_RETRY') : 'FINALIZE_REFUSED'
+    }
   }
 }
 

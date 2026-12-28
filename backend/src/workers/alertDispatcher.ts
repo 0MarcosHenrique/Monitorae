@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@prisma/client'
 import { logSafeError } from '../lib/safeLog'
 import type * as StoreModule from '../services/alertDeliveryStore'
+import { retryDelayTable, type RetryPolicy } from '../services/alertRetryPolicy'
 import type { AlertDeliveryQueue } from './alertDeliveryQueue'
 
 /**
@@ -12,7 +13,7 @@ import type { AlertDeliveryQueue } from './alertDeliveryQueue'
  * (`releaseUnstarted`: conta no orçamento `infraFailures`, que tem teto) e o dispatcher recua exponencialmente.
  * Nada é criado no import; `start`/`stop` são explícitos, idempotentes e `stop` espera o ciclo em andamento.
  */
-type Store = Pick<typeof StoreModule, 'recoverExpired' | 'claimDueWithinCapacity' | 'releaseUnstarted'>
+type Store = Pick<typeof StoreModule, 'recoverExpired' | 'claimWithQuotas' | 'releaseUnstarted'>
 
 export type DispatcherDeps = {
   prisma: Pick<PrismaClient, '$transaction' | '$queryRaw'>
@@ -21,7 +22,15 @@ export type DispatcherDeps = {
   intervalMs: number
   batchSize: number
   maxInFlight: number
+  /** Cotas 12B-4 (padrão: sem limite além do global). */
+  maxPerUser?: number
+  maxPerChannel?: Partial<Record<string, number>>
+  pendingCeilingPerUser?: number
+  orderOverrunMs?: number
+  /** Política de retry usada ao recuperar entregas de resultado desconhecido (padrão: espera fixa `retryDelayMs`). */
+  retryPolicy?: RetryPolicy
   leaseMs: number
+  /** Espera após falha de infraestrutura (enqueue, claim expirado sem iniciar). */
   retryDelayMs: number
   claimedBy: string
   /** Relógio injetável (testes). Ausente = relógio do banco para as operações de estado. */
@@ -31,7 +40,7 @@ export type DispatcherDeps = {
   backoffMaxMs?: number
 }
 
-export type TickResult = { recovered: number; claimed: number; enqueued: number; releasedOnEnqueueFailure: number; redisDown: boolean; skippedByBackoff: boolean }
+export type TickResult = { recovered: number; claimed: number; enqueued: number; releasedOnEnqueueFailure: number; redisDown: boolean; skippedByBackoff: boolean; saturatedUsers: number }
 
 export type AlertDispatcher = {
   /** Um ciclo (ciclos concorrentes são coalescidos: nunca há dois em paralelo neste processo). */
@@ -53,6 +62,7 @@ export const createAlertDispatcher = (deps: DispatcherDeps): AlertDispatcher => 
   let stopped = true
   let backoffMs = 0
   let backoffUntil = 0
+  let lastSaturationLog = 0
 
   const fail = () => {
     backoffMs = Math.min(backoffMs === 0 ? backoffInitial : backoffMs * 2, backoffMax)
@@ -64,11 +74,11 @@ export const createAlertDispatcher = (deps: DispatcherDeps): AlertDispatcher => 
   }
 
   const cycle = async (): Promise<TickResult> => {
-    const result: TickResult = { recovered: 0, claimed: 0, enqueued: 0, releasedOnEnqueueFailure: 0, redisDown: false, skippedByBackoff: false }
+    const result: TickResult = { recovered: 0, claimed: 0, enqueued: 0, releasedOnEnqueueFailure: 0, redisDown: false, skippedByBackoff: false, saturatedUsers: 0 }
     const retryAt = new Date(clock().getTime() + deps.retryDelayMs)
 
     // 1. Recuperação de claims vencidos (independe do Redis: devolve entregas ao estado devido).
-    const recovered = await store.recoverExpired(prisma, { retryAt, now: deps.now?.() })
+    const recovered = await store.recoverExpired(prisma, { retryAt, retryDelaysMs: deps.retryPolicy ? retryDelayTable(deps.retryPolicy, 20) : undefined, now: deps.now?.() })
 
     result.recovered = recovered.unknownOutcome + recovered.unstarted + recovered.failed
 
@@ -87,9 +97,26 @@ export const createAlertDispatcher = (deps: DispatcherDeps): AlertDispatcher => 
     }
 
     // 3. Reserva (transação curta já confirmada ao retornar) respeitando o teto global.
-    const claimed = await store.claimDueWithinCapacity(prisma, { limit: deps.batchSize, maxInFlight: deps.maxInFlight, claimedBy: deps.claimedBy, leaseMs: deps.leaseMs, now: deps.now?.() })
+    const { claimed, saturatedUsers } = await store.claimWithQuotas(prisma, {
+      limit: deps.batchSize,
+      maxInFlight: deps.maxInFlight,
+      maxPerUser: deps.maxPerUser ?? deps.maxInFlight,
+      maxPerChannel: deps.maxPerChannel,
+      pendingCeilingPerUser: deps.pendingCeilingPerUser,
+      orderOverrunMs: deps.orderOverrunMs,
+      claimedBy: deps.claimedBy,
+      leaseMs: deps.leaseMs,
+      now: deps.now?.(),
+    })
 
     result.claimed = claimed.length
+    result.saturatedUsers = saturatedUsers
+
+    // Saturação: nada é descartado nem vira SKIPPED; só se registra (no máximo 1 vez por minuto, sem ids nem dados de usuário).
+    if (saturatedUsers > 0 && Date.now() - lastSaturationLog > 60_000) {
+      lastSaturationLog = Date.now()
+      console.warn(`[ALERT_DISPATCHER] pending backlog ceiling reached for ${saturatedUsers} user(s); deliveries are kept and dispatched at a reduced per-user rate`)
+    }
 
     // 4. Enfileira só depois do commit. Falha: devolve a reserva sem iniciar e recua.
     for (const delivery of claimed) {
@@ -121,7 +148,7 @@ export const createAlertDispatcher = (deps: DispatcherDeps): AlertDispatcher => 
       .catch((error) => {
         logSafeError('ALERT_DISPATCHER', error, { stage: 'cycle' })
 
-        return { recovered: 0, claimed: 0, enqueued: 0, releasedOnEnqueueFailure: 0, redisDown: false, skippedByBackoff: false }
+        return { recovered: 0, claimed: 0, enqueued: 0, releasedOnEnqueueFailure: 0, redisDown: false, skippedByBackoff: false, saturatedUsers: 0 }
       })
       .finally(() => {
         running = null
