@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
+import { AlertDeliveryRow } from '@/components/AlertDeliveryRow'
 import { RunCheckButton } from '@/components/RunCheckButton'
+import { hasActiveDelivery, type AlertView } from '@/lib/alertDelivery'
 import { apiFetch, authChangedEvent, endpointsChangedEvent, isStaleSessionError } from '@/lib/api'
 
 type HealthCheck = {
@@ -14,14 +16,7 @@ type HealthCheck = {
   checkedAt: string
 }
 
-type Alert = {
-  id: string
-  type: string
-  channel: string
-  message: string
-  sent: boolean
-  createdAt: string
-}
+type Alert = AlertView
 
 type Incident = {
   id: string
@@ -143,14 +138,15 @@ export function EndpointDetailClient({ id }: { id: string }) {
   // Só a resposta da requisição mais recente pode atualizar a tela.
   const latestRequest = useRef(0)
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (options?: { quiet?: boolean }) => {
     const requestId = ++latestRequest.current
 
     try {
       const result = await getEndpoint(id)
 
       if (requestId === latestRequest.current) {
-        setState({ ...result, loading: false })
+        // Atualização periódica silenciosa: um erro transitório não apaga o que já está na tela.
+        setState((current) => (options?.quiet && result.endpoint === null && current.endpoint ? current : { ...result, loading: false }))
       }
     } catch (error) {
       if (!isStaleSessionError(error)) {
@@ -169,13 +165,35 @@ export function EndpointDetailClient({ id }: { id: string }) {
     }
 
     window.addEventListener(authChangedEvent, handleAuthChanged)
-    window.addEventListener(endpointsChangedEvent, load)
+    const handleEndpointsChanged = () => void load()
+
+    window.addEventListener(endpointsChangedEvent, handleEndpointsChanged)
 
     return () => {
       window.removeEventListener(authChangedEvent, handleAuthChanged)
-      window.removeEventListener(endpointsChangedEvent, load)
+      window.removeEventListener(endpointsChangedEvent, handleEndpointsChanged)
     }
   }, [load])
+
+  // Enquanto alguma entrega pode mudar sozinha (PENDING/PROCESSING), atualiza a cada 15 s: sem sobreposição (um pedido por
+  // vez), parado com a aba oculta e ao desmontar, e respostas antigas são descartadas por `latestRequest`.
+  const polling = state.endpoint ? hasActiveDelivery(state.endpoint.alerts) : false
+
+  useEffect(() => {
+    if (!polling) return
+
+    let busy = false
+    const timer = window.setInterval(() => {
+      if (busy || document.hidden) return
+
+      busy = true
+      void load({ quiet: true }).finally(() => {
+        busy = false
+      })
+    }, 15_000)
+
+    return () => window.clearInterval(timer)
+  }, [polling, load])
 
   const { endpoint, error, loading } = state
 
@@ -323,21 +341,12 @@ export function EndpointDetailClient({ id }: { id: string }) {
             <div className="panel-header">
               <div>
                 <h2>Alerts</h2>
-                <p>Created from status changes</p>
+                <p>Created from status changes, with the delivery status of each notification</p>
               </div>
             </div>
             <div className="list-panel">
               {endpoint.alerts.length === 0 ? <p>No alerts yet.</p> : endpoint.alerts.map((alert) => (
-                <div className="list-row" key={alert.id}>
-                  <div className="row-heading">
-                    <strong>{alert.type} via {alert.channel}</strong>
-                    <span className={`mini-badge ${alert.sent ? 'up' : 'pending'}`}>
-                      {alert.sent ? 'SENT' : 'PENDING'}
-                    </span>
-                  </div>
-                  <span>{alert.sent ? 'Sent' : 'Pending'} - {formatDate(alert.createdAt)}</span>
-                  <p>{alert.message}</p>
-                </div>
+                <AlertDeliveryRow key={alert.id} alert={alert} formatDate={formatDate} />
               ))}
             </div>
           </div>

@@ -262,3 +262,23 @@ o UP liberado só é reivindicado no próximo ciclo do dispatcher (<= `ALERT_DIS
 o servidor encerra (o modo `inline`, padrão, não faz esta verificação).
 
 **Ativação e rollback.** Inalterados (seção 11): `ALERT_DELIVERY_MODE=durable` é opt-in, e `inline` continua sendo o padrão.
+
+## 14. API e interface de entrega (01C.12B-5)
+
+**Contrato.** `GET /api/endpoints/:id` devolve `alerts` (20 mais recentes, `createdAt desc`) em forma pública explícita (`backend/src/services/alertDeliveryView.ts`):
+`{ id, endpointId, type, channel, message, sent, sentAt, createdAt, legacy, delivery }`. `delivery` é `null` para registros legados (sem `AlertDelivery`) ou
+`{ deliveryId, status, channel, attempts, maxAttempts, nextAttemptAt, sentAt, lastErrorCode, lastHttpStatus, createdAt }`. A seleção é por whitelist (`DELIVERY_PUBLIC_SELECT`), na mesma query (sem N+1).
+`nextAttemptAt` só aparece em PENDING, `sentAt` só em SENT, `lastErrorCode` só se casar `^[A-Z0-9_]{1,64}$`, `lastHttpStatus` só inteiro 100–599.
+Nunca expostos: `claimToken`, `claimedBy`, `claimExpiresAt`, `attemptStartedAt`, `seq`, `userId`, `channelRef`, `infraFailures`, URLs/tokens/SMTP, erros internos. `sent`/`sentAt` seguem compatíveis.
+
+**Estados na UI.** PENDING sem tentativa = Pending; PENDING com tentativa = Retry scheduled; PROCESSING = Processing (não afirma requisição em voo); SENT = Delivered (aceito pelo provedor, não é recibo de leitura);
+FAILED = Failed; SKIPPED = Not configured (códigos NOT_CONFIGURED/CHANNEL_NOT_CONFIGURED) ou Not sent; CANCELLED = Cancelled; OUTCOME_UNKNOWN não é confirmação. Códigos passam por tabela controlada (`frontend/src/lib/alertDelivery.ts`) com fallback seguro.
+
+**Legado.** Sem `AlertDelivery`: `sent=true` → "Delivered (legacy)"; `sent=false` → "Not confirmed (legacy)", sem sugerir retry durável.
+
+**Refresh.** Reaproveita o carregamento existente; polling de 15 s apenas enquanto houver PENDING/PROCESSING, uma requisição por vez, pausado com aba oculta, limpo no unmount; respostas obsoletas descartadas por `latestRequest`.
+
+**Testes.** `alertDeliveryApi.integration.test.ts` (contrato, isolamento, 401/428/409/404), `frontendAlertDelivery.test.ts` (apresentação e renderização via runner do backend, pois o frontend não tem framework de teste).
+Manual, fora do `npm test`: `npx tsx tests/e2e/browserAlertDelivery.e2e.ts` (variáveis `FRONTEND_DIR`, `SCREEN_DIR`, `BROWSER`; Edge headless via CDP, infra descartável, provedores simulados).
+
+**Limites.** Sem ações manuais (reenviar/cancelar); sem coalescing; observabilidade de saturação fica para 12B-6; o dashboard não exibe alertas.

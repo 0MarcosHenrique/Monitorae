@@ -1,4 +1,5 @@
 import { cancelUnstartedForEndpoint } from '../services/alertDeliveryStore'
+import { DELIVERY_PUBLIC_SELECT, toPublicAlert } from '../services/alertDeliveryView'
 import { FastifyInstance, FastifyReply } from 'fastify'
 import { prisma } from '../lib/prisma'
 import { describeError } from '../lib/safeLog'
@@ -104,6 +105,8 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth, ma
               createdAt: 'desc',
             },
             take: 20,
+            // Estado da entrega durável (no máximo uma por alerta: unique [alertId, channel]); lista branca de campos, sem N+1.
+            include: { deliveries: { select: DELIVERY_PUBLIC_SELECT, take: 1 } },
           },
           incidents: {
             orderBy: {
@@ -118,7 +121,7 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth, ma
         return sendError(reply, 'Endpoint not found', 404)
       }
 
-      return sendSuccess(reply, endpoint)
+      return sendSuccess(reply, { ...endpoint, alerts: endpoint.alerts.map(toPublicAlert) })
     } catch (err) {
       fastify.log.error(describeError(err), 'Request failed')
       return sendError(reply, 'Internal Server Error', 500)
