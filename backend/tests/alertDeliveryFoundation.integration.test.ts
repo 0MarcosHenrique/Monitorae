@@ -572,3 +572,134 @@ describe('01C.12B-1 compatibility with the inline flow and BullMQ identifiers', 
     assert.throws(() => JSON.stringify(raw), /BigInt/)
   })
 })
+
+describe('01C.12B-1.1 audit: claim expiry, fencing and crash recovery', { skip }, () => {
+  beforeEach(settleLeftovers)
+
+  const alertSent = async (alertId: string) => (await prisma.alert.findUniqueOrThrow({ where: { id: alertId } })).sent
+  const lateFinalisers = async (id: string, claimToken: string) => [
+    await store.completeSent(prisma, { id, claimToken }),
+    await store.completeRetry(prisma, { id, claimToken, errorCode: 'HTTP_500', retryAt: minutes(1) }),
+    await store.completeFailed(prisma, { id, claimToken, errorCode: 'HTTP_404' }),
+    await store.releaseUnstarted(prisma, { id, claimToken, errorCode: 'ENQUEUE_FAILED', retryAt: minutes(1) }),
+    await store.beginAttempt(prisma, { id, claimToken }),
+  ]
+
+  it('21: claim expired BEFORE beginAttempt: cannot start; after recovery NO finaliser of the old token does anything, and a stale release cannot cancel the new owner reservation', async () => {
+    const p = await pending()
+    const old = (await claimOne(p.delivery.id))!
+
+    assert.equal(await store.beginAttempt(prisma, { id: old.id, claimToken: old.claimToken!, now: minutes(5) }), null)
+    await store.recoverExpired(prisma, { retryAt: new Date(Date.now() - 1000), now: minutes(5) })
+    assert.deepEqual(await lateFinalisers(old.id, old.claimToken!), [false, null, null, null, null])
+
+    const fresh = (await claimOne(old.id))!
+
+    // o worker antigo tenta devolver a reserva NOVA: o token antigo não é dono dela
+    assert.equal(await store.releaseUnstarted(prisma, { id: old.id, claimToken: old.claimToken!, errorCode: 'ENQUEUE_FAILED', retryAt: minutes(1) }), null)
+    assert.deepEqual(await lateFinalisers(old.id, old.claimToken!), [false, null, null, null, null])
+
+    const now = await row(old.id)
+
+    assert.deepEqual([now.status, now.claimToken, now.attempts, now.infraFailures], ['PROCESSING', fresh.claimToken, 0, 1])
+    assert.equal(await alertSent(p.alertId), false)
+  })
+
+  it('22: claim expired AFTER beginAttempt: OUTCOME_UNKNOWN is never read as delivered (no SENT, no sentAt, no Alert.sent) and a late confirmation of the recovered token is refused', async () => {
+    const p = await pending()
+    const claim = (await claimOne(p.delivery.id))!
+
+    await store.beginAttempt(prisma, { id: claim.id, claimToken: claim.claimToken! })
+    assert.deepEqual(await store.recoverExpired(prisma, { retryAt: minutes(5), now: minutes(2) }), { unknownOutcome: 1, unstarted: 0, failed: 0 })
+
+    const after = (await prisma.$queryRaw<{ status: string; sentAt: Date | null; lastErrorCode: string | null; attempts: number }[]>`SELECT "status", "sentAt", "lastErrorCode", "attempts" FROM "AlertDelivery" WHERE "id" = ${claim.id}`)[0]
+
+    assert.deepEqual([after.status, after.sentAt, after.lastErrorCode, after.attempts], ['PENDING', null, 'OUTCOME_UNKNOWN', 1])
+    assert.deepEqual(await lateFinalisers(claim.id, claim.claimToken!), [false, null, null, null, null])
+    assert.equal(await alertSent(p.alertId), false)
+
+    // esgotadas as tentativas, o desconhecido vira FAILED (nunca SENT) e o espelho continua falso
+    const last = await pending({}, 1)
+    const c = (await claimOne(last.delivery.id))!
+
+    await store.beginAttempt(prisma, { id: c.id, claimToken: c.claimToken! })
+    assert.deepEqual(await store.recoverExpired(prisma, { retryAt: minutes(5), now: minutes(2) }), { unknownOutcome: 0, unstarted: 0, failed: 1 })
+    assert.deepEqual([(await row(c.id)).status, (await row(c.id)).lastErrorCode, await alertSent(last.alertId)], ['FAILED', 'OUTCOME_UNKNOWN', false])
+  })
+
+  it('23: a started claim whose lease expired but was NOT yet recovered may still confirm (avoids a resend)', async () => {
+    const p = await pending()
+    const claim = (await claimOne(p.delivery.id))!
+
+    await store.beginAttempt(prisma, { id: claim.id, claimToken: claim.claimToken! })
+    // o relógio do banco já passou do lease, mas ninguém recuperou: o resultado confirmado é registrado
+    assert.equal(await store.ownsClaim(prisma, { id: claim.id, claimToken: claim.claimToken!, now: minutes(5) }), false)
+    assert.equal(await store.completeSent(prisma, { id: claim.id, claimToken: claim.claimToken!, now: minutes(5) }), true)
+    assert.equal(await alertSent(p.alertId), true)
+    assert.equal((await row(claim.id)).status, 'SENT')
+  })
+
+  it('24: recovery racing with a confirmation (barrier): the held confirmation wins and recovery skips the locked row; two concurrent recoveries recover each row once', async () => {
+    const p = await pending()
+    const claim = (await claimOne(p.delivery.id))!
+
+    await store.beginAttempt(prisma, { id: claim.id, claimToken: claim.claimToken! })
+
+    const written = gate()
+    const hold = gate()
+    const holding = {
+      $transaction: async <T>(fn: (tx: any) => Promise<T>): Promise<T> =>
+        prisma.$transaction(async (tx) => {
+          const result = await fn(tx)
+
+          written.release()
+          await hold.promise
+
+          return result
+        }),
+    }
+    const confirming = store.completeSent(holding as never, { id: claim.id, claimToken: claim.claimToken! })
+
+    await written.promise
+    // a transação de confirmação está aberta e segura a linha: a recuperação a PULA em vez de sobrescrever
+    assert.deepEqual(await store.recoverExpired(prisma, { retryAt: minutes(5), now: minutes(5) }), { unknownOutcome: 0, unstarted: 0, failed: 0 })
+    hold.release()
+    assert.equal(await confirming, true)
+    assert.deepEqual([(await row(claim.id)).status, await alertSent(p.alertId)], ['SENT', true])
+
+    // duas recuperações simultâneas: cada claim vencido é recuperado uma única vez
+    const q = await pending()
+    const c = (await claimOne(q.delivery.id))!
+    const results = await Promise.all([store.recoverExpired(prisma, { retryAt: minutes(5), now: minutes(5) }), store.recoverExpired(prisma, { retryAt: minutes(5), now: minutes(5) })])
+
+    assert.equal(results.reduce((sum, r) => sum + r.unstarted, 0), 1)
+    assert.deepEqual([(await row(c.id)).status, (await row(c.id)).infraFailures], ['PENDING', 1])
+  })
+
+  it('25: crash after beginAttempt then a new claim: full cycle keeps attempts honest (2), only the newest owner finishes, mirror only at the end', async () => {
+    const p = await pending()
+    const crashed = (await claimOne(p.delivery.id))!
+
+    await store.beginAttempt(prisma, { id: crashed.id, claimToken: crashed.claimToken! })
+    await store.recoverExpired(prisma, { retryAt: new Date(Date.now() - 1000), now: minutes(5) })
+    assert.equal(await alertSent(p.alertId), false)
+
+    const fresh = (await claimOne(crashed.id))!
+
+    assert.equal((await store.beginAttempt(prisma, { id: fresh.id, claimToken: fresh.claimToken! }))!.attempts, 2)
+    assert.deepEqual(await lateFinalisers(crashed.id, crashed.claimToken!), [false, null, null, null, null])
+    assert.equal(await store.completeSent(prisma, { id: fresh.id, claimToken: fresh.claimToken! }), true)
+    assert.deepEqual([(await row(fresh.id)).status, await alertSent(p.alertId)], ['SENT', true])
+  })
+
+  it('26: deleting the monitor while an attempt is in flight cascades the row away; late finalisers return refusal (no throw, no resurrection of Alert.sent)', async () => {
+    const p = await pending()
+    const claim = (await claimOne(p.delivery.id))!
+
+    await store.beginAttempt(prisma, { id: claim.id, claimToken: claim.claimToken! })
+    await prisma.endpoint.delete({ where: { id: p.endpointId } })
+    assert.deepEqual(await lateFinalisers(claim.id, claim.claimToken!), [false, null, null, null, null])
+    assert.equal(await prisma.alert.count({ where: { id: p.alertId } }), 0)
+    assert.equal(await prisma.alertDelivery.count({ where: { id: claim.id } }), 0)
+  })
+})

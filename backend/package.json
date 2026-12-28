@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
-    "test": "tsx --import ./tests/helpers/isolationPreload.ts --test --test-concurrency=3 tests/**/*.test.ts",
+    "test": "tsx --import ./tests/helpers/isolationPreload.ts --test --test-concurrency=2 tests/**/*.test.ts",
     "start": "node dist/server.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",

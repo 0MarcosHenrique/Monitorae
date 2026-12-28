@@ -83,6 +83,21 @@ objetos SQL fora do modelo Prisma devem ser preservados em futuras migrations.
 
 ## 7. Suíte de testes
 
-`npm test` agora usa `--test-concurrency=3`: com a nova suíte de integração (containers + CLI do Prisma) a
+`npm test` usa `--test-concurrency=2` (era 3 na 12B-1; na 12B-1.1 a concorrência 3 ainda falhou 1 de 2 execuções): com a nova suíte de integração (containers + CLI do Prisma) a
 execução totalmente paralela deixava o teste de navegador `auth-races` (sensível a timing) instável (falhou
-3/3 execuções; sem a nova suíte, 830/830). Com concorrência 3: 850/850 em 4 execuções.
+3/3 execuções; sem a nova suíte, 830/830). Com concorrência 2: 856/856 em 3 execuções consecutivas.
+
+## 8. Auditoria 01C.12B-1.1
+
+- Claims/fencing verificados em PostgreSQL descartável (testes 21–26): claim expirado antes/depois de
+  `beginAttempt`, finalização tardia de worker antigo (todos os finalizadores recusam o token antigo),
+  recuperação concorrente (`SKIP LOCKED` pula a linha segurada por uma confirmação em andamento), novo claim
+  após crash (`attempts` honesto) e exclusão em cascata com tentativa em voo (finalizadores retornam recusa).
+  `OUTCOME_UNKNOWN` nunca vira `SENT`, nunca define `sentAt` nem `Alert.sent`.
+- Mutação: remover o predicado de token de `completeSent` derruba os testes 11 e 25.
+- Lacuna de defesa em profundidade (não corrigida; exige nova migration, sujeita a aprovação): o trigger não
+  protege `claimToken`, `claimedBy`, `claimExpiresAt`, `attemptStartedAt` e `maxAttempts` em atualizações
+  `PROCESSING → PROCESSING`. As primitivas nunca fazem isso; só SQL manual/código futuro incorreto faria.
+- Migrations automáticas em dev: o backend do compose roda `prisma migrate deploy` a cada (re)início e todos
+  os serviços têm `restart: always` (voltam sozinhos quando o Docker Desktop sobe). Estratégia proposta na
+  resposta da auditoria; nada foi alterado em Docker/compose/scripts.
