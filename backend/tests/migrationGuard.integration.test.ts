@@ -19,7 +19,7 @@ const PRISMA_CLI = require.resolve('prisma/build/index.js')
 const GUARD = path.join(backendDir, 'scripts', 'migration-guard.js')
 const repoRoot = path.resolve(backendDir, '..')
 const OLD = ['20260606000000_init', '20260606010000_add_user_password_hash']
-const ALL = [...OLD, '20261228000000_add_alert_delivery']
+const ALL = [...OLD, '20261228000000_add_alert_delivery', '20261229000000_harden_alert_delivery_guard']
 
 let infra: TestInfra
 const transcript: string[] = []

@@ -100,3 +100,33 @@ execução totalmente paralela deixava o teste de navegador `auth-races` (sensí
   `PROCESSING → PROCESSING`. As primitivas nunca fazem isso; só SQL manual/código futuro incorreto faria.
 - Migrations automáticas em dev: tratadas na 01C.12B-1.2 (ver `docs/migrations.md`): a inicialização só verifica o estado;
   a aplicação é manual, confirmada e restrita a destinos de desenvolvimento.
+
+## 9. Endurecimento do trigger (01C.12B-1.2, parte B)
+
+Migration `20261229000000_harden_alert_delivery_guard` (aditiva: só `CREATE OR REPLACE FUNCTION "alert_delivery_guard"()`;
+tabelas, índices, constraints, trigger e dados não mudam; a migration `20261228000000` não foi editada).
+
+Invariantes protegidos (OLD → NEW):
+
+- `maxAttempts` imutável em todo o ciclo de vida (o orçamento aprovado não pode ser ampliado);
+- `PROCESSING → PROCESSING`: `claimToken`, `claimedBy` e `claimExpiresAt` não mudam (não existe renovação de lease);
+  um `attemptStartedAt` existente não pode ser apagado nem refeito;
+- `attempts` cresce somente em +1 e somente quando a tentativa começa (`attemptStartedAt` NULL → valor, dentro de PROCESSING);
+- `infraFailures` cresce somente em +1 e somente quando um claim **não iniciado** termina (`PROCESSING → PENDING | FAILED`);
+- `SENT` exige tentativa iniciada (lacuna nova encontrada na reprodução: uma 2ª rodada de claim, com `attempts ≥ 1`, podia ir a
+  `SENT` sem `beginAttempt`); `PENDING → PROCESSING` nasce sem tentativa iniciada.
+
+**Limite:** o trigger protege invariantes de dados; ele **não autentica** o autor da escrita. Manter o mesmo `claimToken` num
+`UPDATE` não prova que o autor é o dono do claim. A propriedade continua sendo verificada pelas primitivas (CAS por token).
+
+Evidência: `tests/alertDeliveryGuard.integration.test.ts` (B1 reproduz as 13 lacunas na versão anterior, aplica a migration pelo
+CLI, confirma dados idênticos e catálogos idênticos, e que todas passam a ser recusadas; B2 compara banco novo × incremental nos
+catálogos do PostgreSQL e `migrate diff`; B3 remove cada invariante do SQL e prova que a lacuna volta a passar) e o teste 27 de
+`alertDeliveryFoundation.integration.test.ts` (todas as transições legítimas continuam válidas).
+
+### Aplicar ao banco de desenvolvimento (procedimento futuro, não executado)
+
+1. Revisar e aprovar o commit; confirmar que `20261229000000_harden_alert_delivery_guard` está em `backend/prisma/approved-migrations.txt`.
+2. Recriar o backend com o compose novo: `docker compose up -d backend` (passa a rodar `db:check`, que recusará iniciar com a migration pendente — esperado).
+3. `docker compose --profile migrate run --rm -e MIGRATE_CONFIRM=apply:postgres:5432/<banco> migrate`.
+4. `docker compose up -d backend` de novo; o `db:check` deve liberar a inicialização.

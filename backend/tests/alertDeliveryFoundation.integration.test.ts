@@ -140,7 +140,7 @@ describe('01C.12B-1 migration (additive) on a database at the previous version',
         assert.equal((await run(['migrate', 'deploy'], { DATABASE_URL: legacyUrl })).code, 0)
         assert.deepEqual(await snapshot(), before, 'an existing row changed')
         assert.equal((await legacy.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM "AlertDelivery"`)[0].n, 0n, 'a delivery was created for a historical alert')
-        assert.equal((await legacy.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM "_prisma_migrations" WHERE "finished_at" IS NOT NULL`)[0].n, 3n)
+        assert.equal((await legacy.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM "_prisma_migrations" WHERE "finished_at" IS NOT NULL`)[0].n, 4n) // init, password hash, alert delivery e o endurecimento do trigger (01C.12B-1.2)
 
         // Nenhum registro legado é reivindicável nem reenviável.
         mock.method(outboundHttp, 'request', async () => assert.fail('a historical alert must never be re-sent'))
@@ -701,5 +701,47 @@ describe('01C.12B-1.1 audit: claim expiry, fencing and crash recovery', { skip }
     assert.deepEqual(await lateFinalisers(claim.id, claim.claimToken!), [false, null, null, null, null])
     assert.equal(await prisma.alert.count({ where: { id: p.alertId } }), 0)
     assert.equal(await prisma.alertDelivery.count({ where: { id: claim.id } }), 0)
+  })
+  it('27: every legitimate transition still passes the hardened guard (begin, retry, unknown-outcome recovery, unstarted recovery, re-claim, confirmation) and terminals stay immutable', async () => {
+    const p = await pending()
+    const raw = (id: string, set: string) => prisma.$executeRawUnsafe(`UPDATE "AlertDelivery" SET ${set} WHERE "id" = '${id}'`)
+
+    // claim -> begin -> retry (tentativa efetiva 1)
+    const first = (await claimOne(p.delivery.id))!
+
+    assert.equal((await store.beginAttempt(prisma, { id: first.id, claimToken: first.claimToken! }))!.attempts, 1)
+    assert.equal((await store.completeRetry(prisma, { id: first.id, claimToken: first.claimToken!, errorCode: 'HTTP_500', httpStatus: 500, retryAt: new Date(Date.now() - 1000) }))!.status, 'PENDING')
+
+    // claim -> expira sem iniciar -> recuperação de infraestrutura (infraFailures 1, attempts continua 1)
+    const second = (await claimOne(p.delivery.id))!
+
+    await store.recoverExpired(prisma, { retryAt: new Date(Date.now() - 1000), now: minutes(5) })
+    assert.deepEqual([(await row(p.delivery.id)).attempts, (await row(p.delivery.id)).infraFailures], [1, 1])
+    assert.equal(await store.beginAttempt(prisma, { id: second.id, claimToken: second.claimToken! }), null, 'the recovered claim must not start')
+
+    // novo claim -> início (attempts 2) -> claim vence -> resultado desconhecido
+    const third = (await claimOne(p.delivery.id))!
+
+    await store.beginAttempt(prisma, { id: third.id, claimToken: third.claimToken! })
+    await store.recoverExpired(prisma, { retryAt: new Date(Date.now() - 1000), now: minutes(5) })
+    assert.deepEqual([(await row(p.delivery.id)).attempts, (await row(p.delivery.id)).infraFailures, (await row(p.delivery.id)).lastErrorCode], [2, 1, 'OUTCOME_UNKNOWN'])
+    assert.equal(await store.completeSent(prisma, { id: third.id, claimToken: third.claimToken! }), false, 'a late confirmation of the recovered claim is refused')
+
+    // claim novo -> devolução sem iniciar (infraFailures 2) -> claim -> início (attempts 3) -> SENT e espelho
+    const fourth = (await claimOne(p.delivery.id))!
+
+    await store.releaseUnstarted(prisma, { id: fourth.id, claimToken: fourth.claimToken!, errorCode: 'ENQUEUE_FAILED', retryAt: new Date(Date.now() - 1000) })
+
+    const fifth = (await claimOne(p.delivery.id))!
+
+    await store.beginAttempt(prisma, { id: fifth.id, claimToken: fifth.claimToken! })
+    assert.equal(await store.completeSent(prisma, { id: fifth.id, claimToken: fifth.claimToken! }), true)
+
+    const done = await prisma.alertDelivery.findUniqueOrThrow({ where: { id: p.delivery.id } })
+
+    assert.deepEqual([done.status, done.attempts, done.infraFailures], ['SENT', 3, 2])
+    assert.equal((await prisma.alert.findUniqueOrThrow({ where: { id: p.alertId } })).sent, true)
+    await assert.rejects(raw(p.delivery.id, `"attempts" = "attempts" + 1`), /terminal state is immutable/)
+    await assert.rejects(raw(p.delivery.id, `"maxAttempts" = 20`), /maxAttempts is immutable|terminal state/)
   })
 })
