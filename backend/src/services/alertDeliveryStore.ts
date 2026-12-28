@@ -218,6 +218,21 @@ export const completeFailed = async (db: Queryable, { id, claimToken, errorCode,
     RETURNING *`)
 
 /**
+ * Canal NÃO configurado, descoberto ANTES de iniciar a tentativa (01C.12B-3.1): PROCESSING -> SKIPPED / NOT_CONFIGURED.
+ * CAS: token vigente, PROCESSING, lease não vencido e NENHUMA tentativa iniciada. `attempts` não muda (nenhuma tentativa
+ * efetiva), `Alert.sent` não é tocado. Monitor desativado não é SKIPPED (a exclusão cancela). Uma tentativa já iniciada nunca vira SKIPPED (o trigger também recusa). Devolve null se
+ * o claim já não é nosso.
+ */
+export const completeSkipped = async (db: Queryable, { id, claimToken, now }: { id: string; claimToken: string; now?: Date }): Promise<DeliveryRow | null> =>
+  one(await db.$queryRaw<RawRow[]>`
+    UPDATE "AlertDelivery" SET "status" = 'SKIPPED', "lastErrorCode" = 'NOT_CONFIGURED', "lastHttpStatus" = NULL,
+      "claimToken" = NULL, "claimedBy" = NULL, "claimExpiresAt" = NULL, "attemptStartedAt" = NULL, "updatedAt" = ${nowSql(now)}
+    WHERE "id" = ${id} AND "claimToken" = ${claimToken} AND "status" = 'PROCESSING' AND "attemptStartedAt" IS NULL
+      AND "claimExpiresAt" > ${nowSql(now)}
+      AND EXISTS (SELECT 1 FROM "Endpoint" e WHERE e."id" = "AlertDelivery"."endpointId" AND e."isActive")
+    RETURNING *`)
+
+/**
  * Falha de INFRAESTRUTURA antes de iniciar (ex.: o enqueue falhou): devolve a reserva sem gastar tentativa efetiva.
  * `infraFailures` sobe e, ao chegar em `maxInfraFailures`, a entrega vira FAILED (INFRA_EXHAUSTED): sem retry infinito.
  * Recusa (null) se a tentativa já foi iniciada: depois do início o resultado é conhecido ou desconhecido, não "infra".

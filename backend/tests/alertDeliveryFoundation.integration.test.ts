@@ -140,7 +140,7 @@ describe('01C.12B-1 migration (additive) on a database at the previous version',
         assert.equal((await run(['migrate', 'deploy'], { DATABASE_URL: legacyUrl })).code, 0)
         assert.deepEqual(await snapshot(), before, 'an existing row changed')
         assert.equal((await legacy.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM "AlertDelivery"`)[0].n, 0n, 'a delivery was created for a historical alert')
-        assert.equal((await legacy.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM "_prisma_migrations" WHERE "finished_at" IS NOT NULL`)[0].n, 4n) // init, password hash, alert delivery e o endurecimento do trigger (01C.12B-1.2)
+        assert.equal((await legacy.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM "_prisma_migrations" WHERE "finished_at" IS NOT NULL`)[0].n, 5n) // init, password hash, alert delivery, endurecimento do trigger (01C.12B-1.2) e SKIPPED/NOT_CONFIGURED (01C.12B-3.1)
 
         // Nenhum registro legado é reivindicável nem reenviável.
         mock.method(outboundHttp, 'request', async () => assert.fail('a historical alert must never be re-sent'))

@@ -3,7 +3,7 @@ import type { PrismaClient } from '@prisma/client'
 import { logSafeError } from '../lib/safeLog'
 import type { DeliveryOutcome } from '../services/alertDeliveryOutcome'
 import type * as StoreModule from '../services/alertDeliveryStore'
-import type { AlertChannel } from '../services/alertNotifier'
+import { isChannelConfigured, type AlertChannel } from '../services/alertNotifier'
 import { ALERT_DELIVERY_QUEUE } from './alertDeliveryQueue'
 
 /**
@@ -15,7 +15,7 @@ import { ALERT_DELIVERY_QUEUE } from './alertDeliveryQueue'
  *  - o resultado é gravado por CAS com o mesmo token; um worker antigo/tardio é recusado e não toca em nada;
  *  - o processador nunca lança: qualquer falha é registrada só com dados seguros e a linha segue o ciclo de lease/recuperação.
  */
-type Store = Pick<typeof StoreModule, 'loadDeliveryForWorker' | 'beginAttempt' | 'completeSent' | 'completeRetry' | 'completeFailed' | 'releaseUnstarted' | 'cancelUnstartedForEndpoint'>
+type Store = Pick<typeof StoreModule, 'loadDeliveryForWorker' | 'beginAttempt' | 'completeSent' | 'completeRetry' | 'completeFailed' | 'completeSkipped' | 'releaseUnstarted' | 'cancelUnstartedForEndpoint'>
 type Attempt = (channel: AlertChannel, message: string, options: { signal?: AbortSignal; delivery?: { deliveryId: string; eventAt: Date; now?: Date } }) => Promise<DeliveryOutcome>
 
 export type ProcessorDeps = {
@@ -26,6 +26,8 @@ export type ProcessorDeps = {
   retryDelayMs: number
   /** Lease mínimo exigido para iniciar: precisa cobrir o prazo do provedor. */
   minLeaseToStartMs: number
+  /** Configuração efetiva do canal (padrão: `isChannelConfigured`; injetável para testar a corrida de configuração). */
+  isConfigured?: (channel: AlertChannel) => boolean
   /** Relógio injetável (testes). Ausente = relógio do banco. */
   now?: () => Date
 }
@@ -92,6 +94,13 @@ export const createDeliveryProcessor = (deps: ProcessorDeps) => {
         return 'LEASE_TOO_SHORT'
       }
 
+      // Canal sem configuração efetiva: SKIPPED sob o claim vigente, SEM iniciar tentativa (attempts intacto, nenhuma chamada
+      // externa). Recusado (claim já não é nosso) = nada a fazer. Se a configuração mudar entre esta checagem e o envio, o
+      // notificador devolve NOT_CONFIGURED com a tentativa JÁ iniciada: aí ela não pode virar SKIPPED e termina FAILED (ver finalize).
+      if (!(deps.isConfigured ?? isChannelConfigured)(delivery.channel)) {
+        return (await store.completeSkipped(prisma, { id: deliveryId, claimToken, now: clock() })) ? 'SKIPPED_NOT_CONFIGURED' : 'FINALIZE_REFUSED'
+      }
+
       // Direito exclusivo de iniciar. Recusado = não chama o provedor.
       const started = await store.beginAttempt(prisma, { id: deliveryId, claimToken, now: clock() })
 
@@ -119,7 +128,8 @@ const finalize = async (deps: ProcessorDeps, id: string, claimToken: string, out
     case 'PERMANENT':
       return (await store.completeFailed(prisma, { id, claimToken, errorCode: outcome.code, httpStatus: outcome.httpStatus, now })) ? 'FAILED' : 'FINALIZE_REFUSED'
     case 'NOT_CONFIGURED':
-      // O gatilho do banco não permite PROCESSING -> SKIPPED; terminar em FAILED/NOT_CONFIGURED é o que o schema atual permite.
+      // Corrida rara: a configuração sumiu DEPOIS da checagem e da `beginAttempt`. A tentativa já está contada e uma tentativa
+      // iniciada não pode ser SKIPPED (trigger), então termina FAILED/NOT_CONFIGURED. O caso normal é tratado antes de começar.
       return (await store.completeFailed(prisma, { id, claimToken, errorCode: 'NOT_CONFIGURED', now })) ? 'SKIPPED_NOT_CONFIGURED' : 'FINALIZE_REFUSED'
     case 'TRANSIENT':
       return (await store.completeRetry(prisma, { id, claimToken, errorCode: outcome.code, httpStatus: outcome.httpStatus, retryAt, now })) ? 'RETRY' : 'FINALIZE_REFUSED'

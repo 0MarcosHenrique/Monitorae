@@ -199,6 +199,26 @@ continuam pendentes se voltar a `inline` (e voltam a ser processadas ao reativar
 
 **Limites residuais.** (1) Entrega at-least-once: crash após aceite do provedor e antes da confirmação gera duplicata possível
 (mesma `Ref`/Message-ID). (2) SMTP na porta 465 (TLS implícito) não é cancelável pelo socket: limitado pelos timeouts de
-conexão/greeting/socket. (3) O trigger não permite `PROCESSING→SKIPPED`; `NOT_CONFIGURED` descoberto no worker termina `FAILED`
-com `lastErrorCode='NOT_CONFIGURED'` (correção futura: migration que permita essa transição). (4) Retry fixo, sem jitter/cotas/ordem
+conexão/greeting/socket. (3) *(resolvido na 12B-3.1, ver seção 12.)* (4) Retry fixo, sem jitter/cotas/ordem
 (12B-4).
+
+## 12. NOT_CONFIGURED → SKIPPED (01C.12B-3.1)
+
+**Causa.** O worker só descobria "canal não configurado" dentro de `attemptDelivery`, isto é, DEPOIS de `beginAttempt`. A
+tentativa já estava contada e o trigger (`alert_delivery_guard`) proibia `PROCESSING → SKIPPED`, então a entrega terminava
+`FAILED`/`NOT_CONFIGURED` e gastava uma tentativa efetiva sem enviar nada.
+
+**Correção.** (1) O worker consulta a configuração efetiva (`isChannelConfigured`, as mesmas condições do notificador) ANTES de
+`beginAttempt`; se faltar configuração, `completeSkipped` finaliza `SKIPPED`/`NOT_CONFIGURED` sob o claim vigente. CAS: token,
+`PROCESSING`, lease vigente, sem tentativa iniciada e monitor ativo. `attempts` e `infraFailures` não mudam, nenhuma chamada
+externa é feita e `Alert.sent` continua `false`. (2) Migration aditiva `20261230000000_allow_skipped_not_configured` (só
+substitui o corpo da função): aceita `PROCESSING → SKIPPED` somente com `attemptStartedAt` nulo (antes e depois) e
+`lastErrorCode='NOT_CONFIGURED'`; todos os demais invariantes permanecem (`PENDING → SKIPPED` segue proibido, terminais são
+imutáveis, contadores inalterados, claim limpo pelo CHECK). O trigger protege invariantes de dados; a autoria do claim é do CAS.
+
+**Corrida de configuração.** Se a configuração sumir entre a checagem e o envio, `attemptDelivery` devolve `NOT_CONFIGURED` com a
+tentativa JÁ iniciada: ela não pode virar SKIPPED e termina `FAILED`/`NOT_CONFIGURED` (a tentativa está contada). Falhas
+permanentes reais (HTTP 4xx, configuração inválida) continuam `FAILED`.
+
+**Códigos.** Entregas criadas já SKIPPED pelo runner usam `CHANNEL_NOT_CONFIGURED`; as finalizadas pelo worker usam
+`NOT_CONFIGURED`. **Rollback.** Recriar a função como na migration 20261229000000 (sem o ramo SKIPPED); linhas já SKIPPED seguem válidas.

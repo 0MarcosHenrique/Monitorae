@@ -4,3 +4,4 @@
 20260606010000_add_user_password_hash
 20261228000000_add_alert_delivery
 20261229000000_harden_alert_delivery_guard
+20261230000000_allow_skipped_not_configured

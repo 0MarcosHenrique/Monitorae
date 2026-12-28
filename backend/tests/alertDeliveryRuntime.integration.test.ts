@@ -93,7 +93,7 @@ const now = () => new Date(Date.now() + clock.offsetMs)
 type Rig = ReturnType<typeof makeRig>
 const rigs: Rig[] = []
 const extraClients: PrismaClient[] = []
-const makeRig = (opts: { script?: Script; maxInFlight?: number; leaseMs?: number; minLease?: number; retryDelayMs?: number; concurrency?: number; batch?: number; clientOverride?: PrismaClient; useClock?: boolean; queue?: ReturnType<Mods['queueMod']['createAlertDeliveryQueue']>; queueName?: string } = {}) => {
+const makeRig = (opts: { script?: Script; maxInFlight?: number; leaseMs?: number; minLease?: number; retryDelayMs?: number; concurrency?: number; batch?: number; clientOverride?: PrismaClient; useClock?: boolean; queue?: ReturnType<Mods['queueMod']['createAlertDeliveryQueue']>; queueName?: string; isConfigured?: (channel: string) => boolean } = {}) => {
   const name = opts.queueName ?? `alert-test-${randomBytes(4).toString('hex')}`
   const calls: Call[] = []
   const queue = opts.queue ?? m.queueMod.createAlertDeliveryQueue({ connection: connection(), name, operationTimeoutMs: 1_500 })
@@ -105,7 +105,7 @@ const makeRig = (opts: { script?: Script; maxInFlight?: number; leaseMs?: number
 
     return (opts.script ? opts.script(call, calls.length - 1) : m.outcome.ACCEPTED(204)) as never
   }
-  const processor = m.workerMod.createDeliveryProcessor({ prisma: db, store: m.store, attempt, retryDelayMs: opts.retryDelayMs ?? 0, minLeaseToStartMs: opts.minLease ?? 1_000, now: opts.useClock ? now : undefined })
+  const processor = m.workerMod.createDeliveryProcessor({ prisma: db, store: m.store, attempt, retryDelayMs: opts.retryDelayMs ?? 0, minLeaseToStartMs: opts.minLease ?? 1_000, isConfigured: (opts.isConfigured ?? (() => true)) as never, now: opts.useClock ? now : undefined })
   const dispatcher = m.dispatcherMod.createAlertDispatcher({ prisma: db, store: m.store, queue, intervalMs: 60_000, batchSize: opts.batch ?? 8, maxInFlight: opts.maxInFlight ?? 50, leaseMs: opts.leaseMs ?? 60_000, retryDelayMs: opts.retryDelayMs ?? 0, claimedBy: `test-${name}`, now: opts.useClock ? now : undefined })
   const rig = {
     name,
@@ -520,7 +520,7 @@ describe('01C.12B-3 dispatcher, queue and worker', { skip }, () => {
 
     // o provedor aceita, mas a confirmação não chega a ser gravada (o processo morre): o processador devolve ERROR e nada muda
     const failingStore = { ...m.store, completeSent: async () => { throw new Error('process killed') } } as unknown as typeof m.store
-    const crashing = m.workerMod.createDeliveryProcessor({ prisma, store: failingStore, attempt: async (c, msg, o) => (rig.calls.push({ channel: c, message: msg, deliveryId: o.delivery?.deliveryId }), m.outcome.ACCEPTED(204)), retryDelayMs: 0, minLeaseToStartMs: 1_000, now })
+    const crashing = m.workerMod.createDeliveryProcessor({ prisma, store: failingStore, attempt: async (c, msg, o) => (rig.calls.push({ channel: c, message: msg, deliveryId: o.delivery?.deliveryId }), m.outcome.ACCEPTED(204)), retryDelayMs: 0, minLeaseToStartMs: 1_000, isConfigured: () => true, now })
     const [second] = await m.store.claimDueWithinCapacity(prisma, { limit: 1, maxInFlight: 5, claimedBy: 'w', leaseMs: 60_000, now: now() })
 
     assert.equal(await crashing({ deliveryId: second.id, claimToken: second.claimToken! }), 'ERROR')
@@ -538,7 +538,7 @@ describe('01C.12B-3 dispatcher, queue and worker', { skip }, () => {
     assert.equal(new Set(rig.calls.map((c) => c.deliveryId)).size, 1)
   })
 
-  it('result mapping: ACCEPTED->SENT, PERMANENT->FAILED, NOT_CONFIGURED->FAILED/NOT_CONFIGURED (the guard does not allow PROCESSING->SKIPPED), TRANSIENT->retry, UNKNOWN->retry marked OUTCOME_UNKNOWN, budget exhausted->FAILED', async () => {
+  it('result mapping: ACCEPTED->SENT, PERMANENT->FAILED, NOT_CONFIGURED returned AFTER the attempt started->FAILED/NOT_CONFIGURED (a started attempt cannot be skipped), TRANSIENT->retry, UNKNOWN->retry marked OUTCOME_UNKNOWN, budget exhausted->FAILED', async () => {
     const cases: [string, import('../src/services/alertDeliveryOutcome').DeliveryOutcome, string, string | null][] = [
       ['ACCEPTED', { kind: 'ACCEPTED', httpStatus: 204 }, 'SENT', null],
       ['PERMANENT', { kind: 'PERMANENT', code: 'HTTP_404', httpStatus: 404 }, 'FAILED', 'HTTP_404'],
@@ -568,6 +568,133 @@ describe('01C.12B-3 dispatcher, queue and worker', { skip }, () => {
 
     await rig.processor({ deliveryId: claim.id, claimToken: claim.claimToken! })
     assert.equal((await row(last.deliveryId)).status, 'FAILED')
+  })
+})
+
+describe('01C.12B-3.1 NOT_CONFIGURED is SKIPPED before any attempt starts', { skip }, () => {
+  const claimOne = async () => (await m.store.claimDueWithinCapacity(prisma, { limit: 1, maxInFlight: 5, claimedBy: 'w', leaseMs: 60_000 }))[0]
+  const clear = () => {
+    for (const k of ['DISCORD_WEBHOOK_URL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'SMTP_HOST', 'SMTP_USER', 'SMTP_PASS', 'ALERT_EMAIL_FROM', 'ALERT_EMAIL_TO']) delete process.env[k]
+  }
+
+  it('an unconfigured channel ends SKIPPED/NOT_CONFIGURED under the current claim: no external request, no effective attempt, Alert.sent stays false, for every channel', async () => {
+    clear()
+
+    const requests = mock.method(outboundHttp, 'request', async () => ({ status: 204, statusText: '', headers: {}, body: Buffer.from(''), truncated: false }) as never)
+
+    for (const channel of ['DISCORD', 'TELEGRAM', 'EMAIL'] as const) {
+      await settleLeftovers()
+
+      const f = await delivery(channel)
+      const real = m.workerMod.createDeliveryProcessor({ prisma, store: m.store, attempt: m.notifier.attemptDelivery, retryDelayMs: 0, minLeaseToStartMs: 1_000 })
+      const claim = await claimOne()
+
+      assert.equal(await real({ deliveryId: claim.id, claimToken: claim.claimToken! }), 'SKIPPED_NOT_CONFIGURED', channel)
+
+      const r = await row(f.deliveryId)
+
+      assert.deepEqual([r.status, r.lastErrorCode, r.attempts, r.infraFailures, r.claimToken, r.attemptStartedAt], ['SKIPPED', 'NOT_CONFIGURED', 0, 0, null, null], channel)
+      assert.equal(await alertSent(f.alertId), false)
+    }
+
+    assert.equal(requests.mock.callCount(), 0, 'nothing was sent to any provider')
+  })
+
+  it('a configured channel still delivers; a real permanent HTTP failure is still FAILED (not SKIPPED); a started attempt is never skipped', async () => {
+    Object.assign(process.env, { DISCORD_WEBHOOK_URL: WEBHOOK })
+    mock.method(outboundHttp, 'request', async () => ({ status: 404, statusText: '', headers: {}, body: Buffer.from('nope'), truncated: false }) as never)
+
+    const failed = await delivery()
+    const real = m.workerMod.createDeliveryProcessor({ prisma, store: m.store, attempt: m.notifier.attemptDelivery, retryDelayMs: 0, minLeaseToStartMs: 1_000 })
+    const claim = await claimOne()
+
+    assert.equal(await real({ deliveryId: claim.id, claimToken: claim.claimToken! }), 'FAILED')
+    assert.deepEqual([(await row(failed.deliveryId)).status, (await row(failed.deliveryId)).lastErrorCode, (await row(failed.deliveryId)).attempts], ['FAILED', 'HTTP_404', 1])
+    mock.restoreAll()
+    mock.method(outboundHttp, 'request', async () => ({ status: 204, statusText: '', headers: {}, body: Buffer.from(''), truncated: false }) as never)
+
+    const ok = await delivery()
+    const claim2 = await claimOne()
+
+    assert.equal(await real({ deliveryId: claim2.id, claimToken: claim2.claimToken! }), 'SENT')
+    assert.equal(await alertSent(ok.alertId), true)
+
+    const started = await delivery()
+    const claim3 = await claimOne()
+
+    await m.store.beginAttempt(prisma, { id: claim3.id, claimToken: claim3.claimToken! })
+    assert.equal(await m.store.completeSkipped(prisma, { id: claim3.id, claimToken: claim3.claimToken! }), null, 'the CAS refuses a started attempt')
+    await assert.rejects(prisma.$executeRawUnsafe(`UPDATE "AlertDelivery" SET "status"='SKIPPED',"lastErrorCode"='NOT_CONFIGURED',"claimToken"=NULL,"claimedBy"=NULL,"claimExpiresAt"=NULL,"attemptStartedAt"=NULL,"updatedAt"=now() WHERE "id"='${started.deliveryId}'`), /can only be SKIPPED from an unstarted claim/)
+    assert.equal((await row(started.deliveryId)).status, 'PROCESSING')
+  })
+
+  it('an old worker, an expired claim and a recovered claim cannot skip; a terminal SKIPPED is immutable', async () => {
+    const rig = makeRig({ useClock: true, isConfigured: () => false })
+    const f = await delivery()
+    const claim = await claimOne()
+
+    // lease vencido (relógio avançado): o CAS recusa e a linha não muda
+    assert.equal(await m.store.completeSkipped(prisma, { id: claim.id, claimToken: claim.claimToken!, now: new Date(Date.now() + 120_000) }), null)
+    assert.equal((await row(f.deliveryId)).status, 'PROCESSING')
+    // token errado (worker antigo)
+    assert.equal(await m.store.completeSkipped(prisma, { id: claim.id, claimToken: 'old-token-0000' }), null)
+    // claim recuperado e re-reivindicado: o job do claim antigo é STALE_CLAIM
+    clock.offsetMs = 120_000
+    await rig.dispatcher.tick()
+    assert.equal(await rig.processor({ deliveryId: claim.id, claimToken: claim.claimToken! }), 'STALE_CLAIM')
+    assert.equal(rig.calls.length, 0)
+
+    const fresh = await row(f.deliveryId)
+
+    assert.equal(await rig.processor({ deliveryId: claim.id, claimToken: fresh.claimToken! }), 'SKIPPED_NOT_CONFIGURED')
+    assert.deepEqual([(await row(f.deliveryId)).status, (await row(f.deliveryId)).infraFailures, (await row(f.deliveryId)).attempts], ['SKIPPED', 1, 0])
+    assert.equal(await m.store.completeSkipped(prisma, { id: claim.id, claimToken: fresh.claimToken! }), null)
+    await assert.rejects(prisma.$executeRawUnsafe(`UPDATE "AlertDelivery" SET "status"='PENDING',"updatedAt"=now() WHERE "id"='${f.deliveryId}'`), /terminal state is immutable/)
+  })
+
+  it('a deactivated monitor is never SKIPPED: the CAS refuses and the delivery stays for the cancellation path', async () => {
+    const f = await delivery()
+    const claim = await claimOne()
+
+    await prisma.endpoint.update({ where: { id: f.endpointId }, data: { isActive: false } })
+    assert.equal(await m.store.completeSkipped(prisma, { id: claim.id, claimToken: claim.claimToken! }), null)
+    await m.store.cancelUnstartedForEndpoint(prisma, { endpointId: f.endpointId })
+    assert.equal((await row(f.deliveryId)).status, 'CANCELLED')
+  })
+
+  it('two concurrent workers on the same claim: exactly one skips, the other changes nothing, no provider call', async () => {
+    const rig = makeRig({ isConfigured: () => false })
+    const f = await delivery()
+    const claim = await claimOne()
+    const payload = { deliveryId: claim.id, claimToken: claim.claimToken! }
+    const results = await Promise.all([rig.processor(payload), rig.processor(payload), rig.processor(payload)])
+
+    assert.equal(results.filter((r) => r === 'SKIPPED_NOT_CONFIGURED').length, 1)
+    assert.ok(results.every((r) => ['SKIPPED_NOT_CONFIGURED', 'STALE_CLAIM', 'FINALIZE_REFUSED'].includes(r)), results.join())
+    assert.equal(rig.calls.length, 0)
+    assert.deepEqual([(await row(f.deliveryId)).status, (await row(f.deliveryId)).attempts], ['SKIPPED', 0])
+  })
+
+  it('configuration race: the channel loses its configuration AFTER the check and the notifier says NOT_CONFIGURED: the attempt was started, so it ends FAILED/NOT_CONFIGURED (never SKIPPED)', async () => {
+    const f = await delivery()
+    const rig = makeRig({ isConfigured: () => true, script: () => ({ kind: 'NOT_CONFIGURED', code: 'NOT_CONFIGURED' }) })
+    const claim = await claimOne()
+
+    assert.equal(await rig.processor({ deliveryId: claim.id, claimToken: claim.claimToken! }), 'SKIPPED_NOT_CONFIGURED')
+
+    const r = await row(f.deliveryId)
+
+    assert.deepEqual([r.status, r.lastErrorCode, r.attempts], ['FAILED', 'NOT_CONFIGURED', 1])
+    assert.equal(rig.calls.length, 1)
+  })
+
+  it('mutation: if the worker did not check the configuration, the unconfigured channel would consume an attempt and end FAILED (the SKIPPED tests are sensitive)', async () => {
+    const f = await delivery()
+    const rig = makeRig({ isConfigured: () => true, script: () => ({ kind: 'NOT_CONFIGURED', code: 'NOT_CONFIGURED' }) })
+    const claim = await claimOne()
+
+    await rig.processor({ deliveryId: claim.id, claimToken: claim.claimToken! })
+    assert.notDeepEqual([(await row(f.deliveryId)).status, (await row(f.deliveryId)).attempts], ['SKIPPED', 0])
   })
 })
 
@@ -647,7 +774,7 @@ describe('01C.12B-3 monitor deletion, isolation from health checks and historica
         return loaded
       },
     } as unknown as typeof m.store
-    const processor = m.workerMod.createDeliveryProcessor({ prisma, store: racing, attempt: async () => (rig.calls.push({ channel: 'x', message: 'x' }), m.outcome.ACCEPTED(204)), retryDelayMs: 0, minLeaseToStartMs: 1_000 })
+    const processor = m.workerMod.createDeliveryProcessor({ prisma, store: racing, attempt: async () => (rig.calls.push({ channel: 'x', message: 'x' }), m.outcome.ACCEPTED(204)), retryDelayMs: 0, minLeaseToStartMs: 1_000, isConfigured: () => true })
 
     assert.equal(await processor({ deliveryId: claim.id, claimToken: claim.claimToken! }), 'NOT_STARTED')
     assert.equal(rig.calls.length, 0)

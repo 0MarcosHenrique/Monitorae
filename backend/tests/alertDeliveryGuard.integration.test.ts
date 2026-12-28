@@ -19,8 +19,10 @@ const skip = !dockerAvailable() && 'Docker daemon not available (integration tes
 const PRISMA_CLI = require.resolve('prisma/build/index.js')
 const MIGRATIONS = path.join(backendDir, 'prisma', 'migrations')
 const HARDEN = '20261229000000_harden_alert_delivery_guard'
+const SKIP_MIG = '20261230000000_allow_skipped_not_configured'
 const BEFORE = ['20260606000000_init', '20260606010000_add_user_password_hash', '20261228000000_add_alert_delivery']
 const HARDEN_SQL = readFileSync(path.join(MIGRATIONS, HARDEN, 'migration.sql'), 'utf8')
+const SKIP_SQL = readFileSync(path.join(MIGRATIONS, SKIP_MIG, 'migration.sql'), 'utf8')
 
 let infra: TestInfra
 
@@ -58,13 +60,13 @@ const newDb = () => {
   return { name, url }
 }
 /** Banco na versão ANTERIOR: só as três primeiras migrations (cópia temporária; o diretório real nunca é alterado). */
-const deployBefore = async (db: { url: string }) => {
+const deployBefore = async (db: { url: string }, names: string[] = BEFORE) => {
   const work = mkdtempSync(path.join(os.tmpdir(), 'monitorae-guardsql-'))
 
   try {
     mkdirSync(path.join(work, 'prisma', 'migrations'), { recursive: true })
     cpSync(path.join(backendDir, 'prisma', 'schema.prisma'), path.join(work, 'prisma', 'schema.prisma'))
-    for (const name of BEFORE) cpSync(path.join(MIGRATIONS, name), path.join(work, 'prisma', 'migrations', name), { recursive: true })
+    for (const name of names) cpSync(path.join(MIGRATIONS, name), path.join(work, 'prisma', 'migrations', name), { recursive: true })
     writeFileSync(path.join(work, 'prisma', 'migrations', 'migration_lock.toml'), 'provider = "postgresql"\n')
 
     const result = await cli(['migrate', 'deploy', '--schema', path.join(work, 'prisma', 'schema.prisma')], { DATABASE_URL: db.url })
@@ -174,7 +176,7 @@ describe('01C.12B-1.2 B: hardened alert_delivery_guard', { skip }, () => {
       // aplicação incremental pelo CLI: só a migration nova está pendente
       assert.equal(psql(db.name, `SELECT count(*) FROM _prisma_migrations`), '3')
       await deployAll(db)
-      assert.equal(psql(db.name, `SELECT count(*) FROM _prisma_migrations WHERE finished_at IS NOT NULL`), '4')
+      assert.equal(psql(db.name, `SELECT count(*) FROM _prisma_migrations WHERE finished_at IS NOT NULL`), '5')
 
       // 15: dados preservados; nada além do corpo da função mudou nos catálogos
       assert.equal(dataHash(db), dataBefore)
@@ -250,6 +252,122 @@ describe('01C.12B-1.2 B: hardened alert_delivery_guard', { skip }, () => {
       // restaurar a função real e confirmar que tudo volta a ser recusado
       await client.$executeRawUnsafe(HARDEN_SQL)
       for (const probe of PROBES) assert.notEqual(await outcome(client, probe), 'allowed', probe.name)
+    } finally {
+      await client.$disconnect()
+    }
+  })
+})
+
+// ----------------------------------------------------------------------------------------------------------------------
+// 01C.12B-3.1: PROCESSING -> SKIPPED (NOT_CONFIGURED) somente antes de iniciar a tentativa.
+// ----------------------------------------------------------------------------------------------------------------------
+const SKIP_OK = `"status"='SKIPPED',"lastErrorCode"='NOT_CONFIGURED',${CLEAR}`
+const SKIP_PROBES: Probe[] = [
+  { name: 'unstarted claim -> SKIPPED NOT_CONFIGURED', state: 'unstarted', set: SKIP_OK, refused: /never/ },
+  { name: 'PENDING -> SKIPPED', state: 'pending', set: SKIP_OK, refused: /Invalid AlertDelivery transition/ },
+  { name: 'started attempt -> SKIPPED', state: 'started', set: SKIP_OK, refused: /can only be SKIPPED from an unstarted claim/, message: 'AlertDelivery can only be SKIPPED from an unstarted claim with reason NOT_CONFIGURED' },
+  { name: 'unstarted claim -> SKIPPED with another reason', state: 'unstarted', set: `"status"='SKIPPED',"lastErrorCode"='HTTP_404',${CLEAR}`, refused: /can only be SKIPPED from an unstarted claim/, message: 'AlertDelivery can only be SKIPPED from an unstarted claim with reason NOT_CONFIGURED' },
+  { name: 'SKIPPED consuming an attempt', state: 'unstarted', set: `${SKIP_OK},"attempts"="attempts"+1`, refused: /attempts may only grow/ },
+  { name: 'SKIPPED charging infraFailures', state: 'unstarted', set: `${SKIP_OK},"infraFailures"="infraFailures"+1`, refused: /infraFailures may only grow/ },
+  { name: 'SKIPPED keeping the claim', state: 'unstarted', set: `"status"='SKIPPED',"lastErrorCode"='NOT_CONFIGURED'`, refused: /AlertDelivery_claim_chk/ },
+]
+
+describe('01C.12B-3.1: PROCESSING -> SKIPPED for NOT_CONFIGURED', { skip }, () => {
+  it('S1: on the previous schema the legitimate skip is refused; the incremental migration preserves data and catalogs, allows ONLY the legitimate skip and keeps terminals immutable', async () => {
+    const db = newDb()
+
+    await deployBefore(db, [...BEFORE, HARDEN])
+
+    const client = new PrismaClient({ datasources: { db: { url: db.url } } })
+
+    try {
+      assert.match(await outcome(client, SKIP_PROBES[0]), /Invalid AlertDelivery transition/, 'before: the schema refuses PROCESSING -> SKIPPED')
+
+      for (const state of ['pending', 'unstarted', 'started', 'reclaimed'] as const) await seed(client, state)
+
+      const done = await seed(client, 'pending')
+
+      await client.$executeRawUnsafe(`UPDATE "AlertDelivery" SET "status"='CANCELLED',"lastErrorCode"='TEST',"updatedAt"=now() WHERE "id"='${done}'`)
+
+      const dataBefore = dataHash(db)
+      const catalogBefore = catalog(db)
+
+      assert.equal(psql(db.name, `SELECT count(*) FROM _prisma_migrations`), '4')
+      await deployAll(db)
+      assert.equal(psql(db.name, `SELECT count(*) FROM _prisma_migrations WHERE finished_at IS NOT NULL`), '5')
+      assert.equal(dataHash(db), dataBefore, 'historical data preserved')
+
+      const catalogAfter = catalog(db)
+
+      assert.deepEqual({ ...catalogAfter, functionBody: '' }, { ...catalogBefore, functionBody: '' })
+      assert.match(catalogAfter.functionBody, /unstarted claim with reason NOT_CONFIGURED/)
+
+      // o único skip legítimo passa; todos os demais continuam recusados
+      assert.equal(await outcome(client, SKIP_PROBES[0]), 'allowed')
+      for (const probe of SKIP_PROBES.slice(1)) {
+        const result = await outcome(client, probe)
+
+        assert.notEqual(result, 'allowed', probe.name)
+        assert.match(result, probe.refused, probe.name)
+      }
+
+      // estado terminal SKIPPED imutável
+      const id = await seed(client, 'unstarted')
+
+      await client.$executeRawUnsafe(`UPDATE "AlertDelivery" SET ${SKIP_OK},"updatedAt"=now() WHERE "id"='${id}'`)
+      for (const set of [`"status"='PENDING'`, `"lastErrorCode"='OTHER'`, `"status"='SENT',"sentAt"=now()`]) {
+        await assert.rejects(client.$executeRawUnsafe(`UPDATE "AlertDelivery" SET ${set},"updatedAt"=now() WHERE "id"='${id}'`), /terminal state is immutable/)
+      }
+
+      // as invariantes anteriores continuam valendo
+      for (const probe of PROBES) assert.match(await outcome(client, probe), probe.refused, probe.name)
+
+      const diff = await cli(['migrate', 'diff', '--from-url', db.url, '--to-schema-datamodel', path.join(backendDir, 'prisma', 'schema.prisma'), '--exit-code'], { DATABASE_URL: db.url })
+
+      assert.equal(diff.code, 0, diff.out)
+    } finally {
+      await client.$disconnect()
+    }
+  })
+
+  it('S2: fresh database and migrated database reach the same catalog (triggers, checks, indexes, function body)', async () => {
+    const fresh = newDb()
+    const incremental = newDb()
+
+    await deployAll(fresh)
+    await deployBefore(incremental, [...BEFORE, HARDEN])
+    await deployAll(incremental)
+    assert.deepEqual(catalog(fresh), catalog(incremental))
+    assert.equal(psql(fresh.name, `SELECT count(*) FROM pg_trigger WHERE tgrelid='"AlertDelivery"'::regclass AND NOT tgisinternal`), '1')
+  })
+
+  it('S3: mutation — dropping the SKIPPED restriction or the SKIPPED transition from the migration SQL is detected', async () => {
+    const db = newDb()
+
+    await deployAll(db)
+
+    const client = new PrismaClient({ datasources: { db: { url: db.url } } })
+
+    try {
+      const message = SKIP_PROBES[2].message as string
+      const mutations: [string, string, (r: string) => boolean][] = [
+        ['restriction removed', SKIP_SQL.replace(new RegExp(`RAISE EXCEPTION '${message}'[^;]*;`), 'NULL;'), (r) => r === 'allowed'],
+      ]
+
+      assert.notEqual(mutations[0][1], SKIP_SQL)
+      await client.$executeRawUnsafe(mutations[0][1])
+      assert.equal(await outcome(client, SKIP_PROBES[2]), 'allowed', 'without the restriction a started attempt could be skipped')
+      assert.equal(await outcome(client, SKIP_PROBES[3]), 'allowed', 'without the restriction any reason could be used')
+
+      const noTransition = SKIP_SQL.replace("'FAILED','CANCELLED','SKIPPED'))", "'FAILED','CANCELLED'))")
+
+      assert.notEqual(noTransition, SKIP_SQL)
+      await client.$executeRawUnsafe(noTransition)
+      assert.match(await outcome(client, SKIP_PROBES[0]), /Invalid AlertDelivery transition/, 'without the transition the legitimate skip is refused')
+
+      await client.$executeRawUnsafe(SKIP_SQL)
+      assert.equal(await outcome(client, SKIP_PROBES[0]), 'allowed')
+      assert.notEqual(await outcome(client, SKIP_PROBES[2]), 'allowed')
     } finally {
       await client.$disconnect()
     }
