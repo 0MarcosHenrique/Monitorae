@@ -28,7 +28,8 @@ const safeName = (value: unknown) => {
 
 /** Webhook de alerta respondeu com status fora de 2xx (só o status é guardado). */
 export class WebhookResponseError extends Error {
-  constructor(readonly httpStatus: number) {
+  /** `retryAfterSec`: espera sugerida pelo provedor, já validada e limitada (nunca o header cru). */
+  constructor(readonly httpStatus: number, readonly retryAfterSec?: number) {
     super('Webhook responded with an error status')
     this.name = 'WebhookResponseError'
   }

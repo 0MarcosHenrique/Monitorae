@@ -161,7 +161,8 @@ describe('alert delivery failures', () => {
   })
 
   it('Telegram: token and chat id are validated by format; a good configuration posts JSON to the fixed host', async () => {
-    const calls = mock.method(outboundHttp, 'request', async () => ({ status: 200, body: Buffer.alloc(0) }) as never)
+    // O Telegram responde 200 com {"ok":true,...}: só isso é aceitação (ARC-08).
+    const calls = mock.method(outboundHttp, 'request', async () => ({ status: 200, body: Buffer.from('{"ok":true,"result":{}}') }) as never)
 
     process.env.TELEGRAM_BOT_TOKEN = '../evil?x=1'
     process.env.TELEGRAM_CHAT_ID = '12345'

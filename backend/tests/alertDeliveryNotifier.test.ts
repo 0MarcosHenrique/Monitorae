@@ -35,7 +35,8 @@ afterEach(() => {
 
 const discord = () => void (process.env.DISCORD_WEBHOOK_URL = DISCORD_URL)
 const telegram = () => Object.assign(process.env, { TELEGRAM_BOT_TOKEN: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID: '-100123' })
-const respond = (status: number) => mock.method(outboundHttp, 'request', async () => ({ status, body: Buffer.from(`provider says ${TOKEN}`) }) as never)
+// 2xx: corpo de sucesso do provedor (o Telegram exige {"ok":true}); demais: texto do provedor, que NUNCA pode vazar.
+const respond = (status: number, body?: string, headers: Record<string, string> = {}) => mock.method(outboundHttp, 'request', async () => ({ status, headers, body: Buffer.from(body ?? (status >= 200 && status < 300 ? '{"ok":true}' : `provider says ${TOKEN}`)) }) as never)
 const fail = (error: unknown) => mock.method(outboundHttp, 'request', async () => { throw error })
 const sentBody = (call: number, spy: ReturnType<typeof respond>) => JSON.parse(String((spy.mock.calls[call].arguments[0] as { body: string }).body)) as Record<string, string>
 
@@ -226,7 +227,7 @@ describe('01C.12B-2: structured outcomes per channel', () => {
     assert.equal(kindOf(classifyError({ code: 'ECONNECTION', command: 'CONN' }, webhook)), 'UNKNOWN:SMTP_NETWORK_UNKNOWN', 'without evidence a lost connection may have delivered')
     assert.equal(kindOf(classifyError(Object.assign({ code: 'ECONNECTION', command: 'CONN' }, { [Symbol.for('monitorae.smtp.dataStarted')]: false }), webhook)), 'TRANSIENT:SMTP_CONNECT')
     assert.equal(kindOf(classifyError(Object.assign({ code: 'ECONNECTION', command: 'CONN' }, { [Symbol.for('monitorae.smtp.dataStarted')]: true }), webhook)), 'UNKNOWN:SMTP_NETWORK_UNKNOWN')
-    assert.equal(kindOf(classifyError(new WebhookResponseError(429), { isResponseError: (e) => (e instanceof WebhookResponseError ? e.httpStatus : null), isConfigError: () => false })), 'TRANSIENT:HTTP_429')
+    assert.equal(kindOf(classifyError(new WebhookResponseError(429), { isResponseError: (e) => (e instanceof WebhookResponseError ? { status: e.httpStatus } : null), isConfigError: () => false })), 'TRANSIENT:HTTP_429')
   })
 })
 
@@ -399,5 +400,63 @@ describe('01C.12B-2: compatibility with the inline flow', () => {
     fail(new Error('unexpected'))
     assert.equal(await deliverAlert('DISCORD', 'm'), false)
     await assert.doesNotReject(attemptDelivery('DISCORD', 'm'))
+  })
+})
+
+describe('01C.12B-3 ARC-08/09: provider response semantics and Retry-After', () => {
+  it('Telegram: only {"ok":true} is acceptance; ok:false is a permanent refusal; a body that is not JSON proves nothing (UNKNOWN)', async () => {
+    telegram()
+    respond(200, '{"ok":true,"result":{"message_id":1}}')
+    assert.equal((await attemptDelivery('TELEGRAM', 'm')).kind, 'ACCEPTED')
+    mock.restoreAll()
+    respond(200, '{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}')
+    assert.deepEqual(await attemptDelivery('TELEGRAM', 'm'), { kind: 'PERMANENT', code: 'TELEGRAM_NOT_OK', httpStatus: 200 })
+    for (const body of ['', 'not json', '[]', '{}', '{"ok":"true"}', '{"result":1}']) {
+      mock.restoreAll()
+      respond(200, body)
+      assert.deepEqual(await attemptDelivery('TELEGRAM', 'm'), { kind: 'UNKNOWN', code: 'TELEGRAM_RESPONSE_INVALID' }, JSON.stringify(body))
+    }
+    assert.equal(await deliverAlert('TELEGRAM', 'm'), false, 'the boolean adapter must not report an unconfirmed Telegram message as delivered')
+    assert.ok(!logs.join('\n').includes('chat not found'), 'the provider description must not be logged')
+  })
+
+  it('Discord keeps accepting any 2xx (its success body is empty or irrelevant)', async () => {
+    discord()
+    respond(204, '')
+    assert.deepEqual(await attemptDelivery('DISCORD', 'm'), { kind: 'ACCEPTED', httpStatus: 204 })
+  })
+
+  it('Retry-After (header) and retry_after (Discord/Telegram body) are captured only when valid and bounded; nothing else is kept', async () => {
+    discord()
+    telegram()
+
+    const cases: [number, Record<string, string>, string, number | undefined][] = [
+      [429, { 'retry-after': '30' }, '', 30],
+      [429, {}, '{"retry_after": 2.3}', 3],
+      [429, {}, '{"ok":false,"parameters":{"retry_after":17}}', 17],
+      [503, { 'retry-after': '3600' }, '', 3600],
+      [429, { 'retry-after': '3601' }, '', undefined],
+      [429, { 'retry-after': '-5' }, '', undefined],
+      [429, { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }, '', undefined],
+      [429, { 'retry-after': '1e9' }, '', undefined],
+      [429, {}, '{"retry_after": "10"}', undefined],
+      [429, {}, '{"retry_after": 1e12}', undefined],
+    ]
+
+    for (const [status, headers, body, expected] of cases) {
+      mock.restoreAll()
+      respond(status, body || `secret ${TOKEN}`, headers)
+
+      const outcome = await attemptDelivery('DISCORD', 'm')
+
+      assert.equal(outcome.kind, 'TRANSIENT')
+      assert.equal((outcome as { retryAfterSec?: number }).retryAfterSec, expected, `${JSON.stringify(headers)} ${body}`)
+      assert.deepEqual(Object.keys(outcome).sort(), expected === undefined ? ['code', 'httpStatus', 'kind'] : ['code', 'httpStatus', 'kind', 'retryAfterSec'])
+      assert.ok(!JSON.stringify(outcome).includes(TOKEN))
+    }
+
+    mock.restoreAll()
+    respond(404, '', { 'retry-after': '30' })
+    assert.equal((await attemptDelivery('DISCORD', 'm')).kind, 'PERMANENT', 'a permanent status is never softened by Retry-After')
   })
 })

@@ -539,22 +539,26 @@ describe('01C.12B-1 compatibility with the inline flow and BullMQ identifiers', 
     assert.equal((await prisma.alert.findUniqueOrThrow({ where: { id: f.alertId } })).sent, false)
   })
 
-  it('19: ARC-01: BullMQ 5.78 rejects ids with more than two ":" and merely tolerates the 3-part legacy form (deprecated); `delivery-<id>-<attempt>` is valid, deduplicates one claim and never collides across attempts', async () => {
+  it('19: ARC-01: BullMQ 5.78 rejects ids with more than two ":" and merely tolerates the 3-part legacy form (deprecated); `delivery-<id>-<claimToken>` (ARC-10, 12B-3) is valid, deduplicates one claim and never collides across claims', async () => {
     const queue = new Queue(`arc01-${randomBytes(4).toString('hex')}`, { connection: { host: '127.0.0.1', port: t.infra.redisPort, password: t.infra.redisPassword } })
 
     try {
       const id = 'a1b2c3d4-0000-4000-8000-000000000001'
 
-      assert.equal(store.deliveryJobId(id, 2), `delivery-${id}-2`)
-      assert.ok(!store.deliveryJobId(id, 2).includes(':'))
+      const tokenA = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa'
+      const tokenB = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb'
+
+      assert.equal(store.deliveryJobId(id, tokenA), `delivery-${id}-${tokenA}`)
+      assert.ok(!store.deliveryJobId(id, tokenA).includes(':'))
+      assert.throws(() => store.deliveryJobId(id, 'bad:token'))
       await assert.rejects(queue.add('d', { deliveryId: id }, { jobId: `delivery:${id}:1:extra` }), /cannot contain :/)
 
-      const first = await queue.add('d', { deliveryId: id }, { jobId: store.deliveryJobId(id, 1) })
-      const again = await queue.add('d', { deliveryId: id }, { jobId: store.deliveryJobId(id, 1) })
-      const next = await queue.add('d', { deliveryId: id }, { jobId: store.deliveryJobId(id, 2) })
+      const first = await queue.add('d', { deliveryId: id }, { jobId: store.deliveryJobId(id, tokenA) })
+      const again = await queue.add('d', { deliveryId: id }, { jobId: store.deliveryJobId(id, tokenA) })
+      const next = await queue.add('d', { deliveryId: id }, { jobId: store.deliveryJobId(id, tokenB) })
 
       assert.equal(first.id, again.id)
-      assert.equal(await queue.getJobCountByTypes('waiting', 'delayed'), 2, 'the same claim must be deduplicated, a new attempt must be a new job')
+      assert.equal(await queue.getJobCountByTypes('waiting', 'delayed'), 2, 'the same claim must be deduplicated, a new claim must be a new job')
       assert.notEqual(next.id, first.id)
     } finally {
       await queue.obliterate({ force: true }).catch(() => undefined)

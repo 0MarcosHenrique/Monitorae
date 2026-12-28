@@ -16,7 +16,7 @@ import { sanitizeAlertText } from './alertMessages'
  */
 export type DeliveryOutcome =
   | { kind: 'ACCEPTED'; httpStatus?: number }
-  | { kind: 'TRANSIENT'; code: string; httpStatus?: number }
+  | { kind: 'TRANSIENT'; code: string; httpStatus?: number; retryAfterSec?: number }
   | { kind: 'PERMANENT'; code: string; httpStatus?: number }
   | { kind: 'NOT_CONFIGURED'; code: 'NOT_CONFIGURED' }
   | { kind: 'UNKNOWN'; code: string }
@@ -32,11 +32,11 @@ export const isAccepted = (outcome: DeliveryOutcome): boolean => outcome.kind ==
 // ----------------------------------------------------------------------------------------------------------------------
 
 /** Erro de resposta HTTP do provedor. 2xx é tratado antes (não chega aqui). */
-export const classifyHttpStatus = (status: number): DeliveryOutcome => {
+export const classifyHttpStatus = (status: number, retryAfterSec?: number): DeliveryOutcome => {
   const code = `HTTP_${status}`
 
   if (status >= 200 && status < 300) return ACCEPTED(status)
-  if (status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599)) return { kind: 'TRANSIENT', code, httpStatus: status }
+  if (status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599)) return { kind: 'TRANSIENT', code, httpStatus: status, ...(retryAfterSec === undefined ? {} : { retryAfterSec }) }
   // 400, 401, 403, 404, 410 e os demais 4xx (a requisição em si é o problema); 3xx: redirects nunca são seguidos (config errada).
   if (status >= 300 && status < 500) return { kind: 'PERMANENT', code, httpStatus: status }
 
@@ -106,10 +106,10 @@ const classifySmtp = (error: SmtpLikeError): DeliveryOutcome | null => {
 }
 
 /** Classifica uma falha. Só olha tipos/códigos conhecidos: nunca copia `message`, URL nem corpo do erro. */
-export const classifyError = (error: unknown, webhook: { isResponseError: (e: unknown) => number | null; isConfigError: (e: unknown) => boolean }): DeliveryOutcome => {
-  const status = webhook.isResponseError(error)
+export const classifyError = (error: unknown, webhook: { isResponseError: (e: unknown) => { status: number; retryAfterSec?: number } | null; isConfigError: (e: unknown) => boolean }): DeliveryOutcome => {
+  const response = webhook.isResponseError(error)
 
-  if (status !== null) return classifyHttpStatus(status)
+  if (response !== null) return classifyHttpStatus(response.status, response.retryAfterSec)
   if (webhook.isConfigError(error)) return { kind: 'PERMANENT', code: 'WEBHOOK_NOT_ALLOWED' }
   if (error instanceof OutboundHttpError) return classifyOutbound(error)
   if (error instanceof Error && error.name === 'EmailDeliveryTimeoutError') return { kind: 'UNKNOWN', code: 'EMAIL_DEADLINE' }

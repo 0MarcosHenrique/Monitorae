@@ -1,7 +1,10 @@
 import { prisma } from '../lib/prisma'
 import { createRedisClient } from '../lib/redis'
 import { runHealthCheck } from './checker'
-import { createAlertIntents, deliverAlertIntents, type AlertIntent } from './alertNotifier'
+import { createAlertIntents, deliverAlertIntents, type AlertInput, type AlertIntent } from './alertNotifier'
+import { readAlertDeliveryMode } from './alertDeliveryConfig'
+import { signalDeliveries } from './alertDeliverySignal'
+import { createAlertWithDeliveries } from './alertDeliveryStore'
 import { logSafeError } from '../lib/safeLog'
 import { describeMonitor, sanitizeAlertText } from './alertMessages'
 
@@ -32,7 +35,7 @@ const publishStatusChange = async (endpointId: string, status: string) => {
 export class CheckDiscardedError extends Error {}
 
 type TransitionOutcome =
-  | { stale: false; previousStatus: string | null; intents: AlertIntent[]; name: string }
+  | { stale: false; previousStatus: string | null; intents: AlertIntent[]; durable: boolean; name: string }
   | { stale: true; currentStatus: string | null }
   | null
 
@@ -66,6 +69,7 @@ export const isStale = (observedAt: Date, lastAppliedAt: Date | null): boolean =
  */
 export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, signal?: AbortSignal) => {
   const observedAt = await observationClock()
+  const deliveryMode = readAlertDeliveryMode()
   const result = await runHealthCheck({
     url: endpoint.url,
     method: endpoint.method,
@@ -126,6 +130,16 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
     const previousStatus = row.currentStatus
     const changed = previousStatus !== null && previousStatus !== newStatus
     let intents: AlertIntent[] = []
+    let durable = false
+    // Fluxo de entrega escolhido pela configuração (padrão `inline`). No modo `durable` o alerta e a(s) AlertDelivery nascem
+    // NESTA transação (status + incidente + alerta + entrega) e o runner NUNCA chama o provedor: um único responsável por entrega.
+    const recordAlert = async (input: AlertInput) => {
+      if (deliveryMode === 'durable') {
+        durable = (await createAlertWithDeliveries(tx, input)).length > 0
+      } else {
+        intents = await createAlertIntents(tx, input)
+      }
+    }
 
     // `lastCheckedAt` = INÍCIO da observação aceita mais nova (não o instante da gravação). Só observações aceitas chegam aqui.
     await tx.endpoint.update({ where: { id: endpoint.id }, data: { currentStatus: newStatus, lastCheckedAt: observedAt } })
@@ -138,7 +152,7 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
         await tx.incident.create({ data: { endpointId: endpoint.id, startedAt: new Date(), errorCode: result.statusCode, errorMessage: result.errorMessage } })
       }
 
-      intents = await createAlertIntents(tx, {
+      await recordAlert({
         endpointId: endpoint.id,
         type: 'DOWN',
         message: sanitizeAlertText(`Endpoint ${describeMonitor(row.name, endpoint.url)} is DOWN. Error: ${result.errorMessage || result.statusCode}`),
@@ -146,7 +160,7 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
     }
 
     if (changed && newStatus === 'UP') {
-      intents = await createAlertIntents(tx, {
+      await recordAlert({
         endpointId: endpoint.id,
         type: 'UP_AGAIN',
         message: sanitizeAlertText(`Endpoint ${describeMonitor(row.name, endpoint.url)} recovered.`),
@@ -159,7 +173,7 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
       }
     }
 
-    return { stale: false as const, previousStatus, intents, name: row.name }
+    return { stale: false as const, previousStatus, intents, durable, name: row.name }
   }).catch(async (error) => {
     if (error instanceof CheckDiscardedError) {
       // Resultado não confiável (lease perdido): nada dele permanece, nem no histórico.
@@ -182,7 +196,12 @@ export const processEndpointHealthCheck = async (endpoint: HealthCheckEndpoint, 
     await publishStatusChange(endpoint.id, newStatus).catch((error) => logSafeError('STATUS', error, { stage: 'publish' }))
   }
 
-  await deliverAlertIntents(transition.intents, signal)
+  if (transition.durable) {
+    // Sinal best-effort DEPOIS do commit: nunca bloqueia nem falha o check (sem dispatcher, o próximo ciclo acha a entrega).
+    signalDeliveries()
+  } else {
+    await deliverAlertIntents(transition.intents, signal)
+  }
 
   return {
     healthCheck,

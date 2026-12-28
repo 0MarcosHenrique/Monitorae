@@ -1,3 +1,4 @@
+import { cancelUnstartedForEndpoint } from '../services/alertDeliveryStore'
 import { FastifyInstance, FastifyReply } from 'fastify'
 import { prisma } from '../lib/prisma'
 import { describeError } from '../lib/safeLog'
@@ -278,9 +279,17 @@ export const endpointRoutes = async (fastify: FastifyInstance, { requireAuth, ma
 
       const { id } = result.data
 
-      const deleted = await prisma.endpoint.updateMany({
-        where: { id, userId: request.userId, isActive: true },
-        data: { isActive: false },
+      // A exclusão lógica e o cancelamento das entregas AINDA NÃO INICIADAS são atômicos. Entregas já iniciadas continuam
+      // (a chamada externa não se desfaz) e SENT permanece SENT. Sem AlertDelivery (modo inline) não há nada a cancelar.
+      const deleted = await prisma.$transaction(async (tx) => {
+        const updated = await tx.endpoint.updateMany({
+          where: { id, userId: request.userId, isActive: true },
+          data: { isActive: false },
+        })
+
+        if (updated.count > 0) await cancelUnstartedForEndpoint(tx, { endpointId: id })
+
+        return updated
       })
 
       if (deleted.count === 0) {

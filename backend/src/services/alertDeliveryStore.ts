@@ -170,6 +170,7 @@ export const beginAttempt = async (db: Queryable, { id, claimToken, now }: { id:
     UPDATE "AlertDelivery" SET "attemptStartedAt" = ${nowSql(now)}, "lastAttemptAt" = ${nowSql(now)}, "attempts" = "attempts" + 1, "updatedAt" = ${nowSql(now)}
     WHERE "id" = ${id} AND "claimToken" = ${claimToken} AND "status" = 'PROCESSING' AND "attemptStartedAt" IS NULL
       AND "claimExpiresAt" > ${nowSql(now)} AND "attempts" < "maxAttempts"
+      AND EXISTS (SELECT 1 FROM "Endpoint" e WHERE e."id" = "AlertDelivery"."endpointId" AND e."isActive")
     RETURNING *`)
 
 // ----------------------------------------------------------------------------------------------------------------------
@@ -282,8 +283,57 @@ export const cancelUnstartedForEndpoint = async (db: Queryable, { endpointId, no
 }
 
 /**
- * Identificador do job da futura fila `alert-deliveries` (ARC-01). O BullMQ instalado recusa ':' em ids customizados
- * ("Custom Id cannot contain :"), então o formato é `delivery-<deliveryId>-<attempt>`; o número da tentativa evita que um
- * job concluído e retido com o mesmo id faça um novo `add` ser ignorado em silêncio.
+ * Identificador do job da fila `alert-deliveries` (ARC-01/ARC-10): `delivery-<deliveryId>-<claimToken>`. É estável POR RESERVA:
+ * o mesmo claim enfileirado duas vezes vira um único job; um novo claim (token novo) é um job novo mesmo que `attempts` não
+ * tenha mudado (claim expirado sem iniciar) e mesmo que o job antigo concluído ainda esteja retido no Redis. O BullMQ 5.78
+ * recusa ':' em ids customizados, por isso hífens (uuid e token só têm hexadecimais e hífens).
  */
-export const deliveryJobId = (deliveryId: string, attempt: number): string => `delivery-${deliveryId}-${attempt}`
+export const deliveryJobId = (deliveryId: string, claimToken: string): string => {
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(deliveryId) || !/^[A-Za-z0-9-]{8,64}$/.test(claimToken)) throw new Error('Invalid delivery job identity')
+
+  return `delivery-${deliveryId}-${claimToken}`
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// Capacidade global do claim e leitura para o worker (01C.12B-3).
+// ----------------------------------------------------------------------------------------------------------------------
+
+/** Chave do lock consultivo que serializa SÓ a fase curta de claim (nunca o envio). */
+const CLAIM_LOCK_KEY = 'monitorae:alert-delivery:claim'
+
+/**
+ * Claim com LIMITE GLOBAL: numa transação curta, toma um lock consultivo de transação (serializa dispatchers de TODAS as
+ * instâncias), conta as entregas em PROCESSING (reservadas ou em envio, em qualquer instância) e só reserva o que cabe em
+ * `maxInFlight`. `FOR UPDATE SKIP LOCKED` sozinho não impõe teto agregado; o lock + contagem impõem. A transação não faz
+ * nenhuma chamada externa. Não é cota por usuário/canal (12B-4).
+ */
+export const claimDueWithinCapacity = async (client: Pick<PrismaClient, '$transaction'>, options: ClaimOptions & { maxInFlight: number }): Promise<DeliveryRow[]> => {
+  if (!Number.isInteger(options.maxInFlight) || options.maxInFlight < 1) throw new Error('Invalid claim options')
+
+  return client.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${CLAIM_LOCK_KEY}))`
+
+    const inFlight = Number((await tx.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM "AlertDelivery" WHERE "status" = 'PROCESSING'`)[0].n)
+    const room = Math.min(options.limit, options.maxInFlight - inFlight)
+
+    return room > 0 ? claimDue(tx, { ...options, limit: room }) : []
+  })
+}
+
+export type WorkerDelivery = { delivery: DeliveryRow; message: string; eventAt: Date; endpointActive: boolean; leaseRemainingMs: number | null }
+
+/** Tudo de que o worker precisa para uma tentativa (a mensagem fica no banco; o job só leva ids). `leaseRemainingMs` usa o relógio do banco. */
+export const loadDeliveryForWorker = async (db: Queryable, id: string, now?: Date): Promise<WorkerDelivery | null> => {
+  const rows = await db.$queryRaw<(RawRow & { message: string; eventAt: Date; endpointActive: boolean; leaseRemainingMs: number | null })[]>`
+    SELECT d.*, a."message" AS "message", a."createdAt" AS "eventAt", e."isActive" AS "endpointActive",
+      (EXTRACT(EPOCH FROM (d."claimExpiresAt" - ${nowSql(now)})) * 1000)::float8 AS "leaseRemainingMs"
+    FROM "AlertDelivery" d JOIN "Alert" a ON a."id" = d."alertId" JOIN "Endpoint" e ON e."id" = d."endpointId"
+    WHERE d."id" = ${id}`
+  const row = rows[0]
+
+  if (!row) return null
+
+  const { message, eventAt, endpointActive, leaseRemainingMs, ...rest } = row
+
+  return { delivery: toRow(rest as RawRow), message, eventAt, endpointActive, leaseRemainingMs }
+}

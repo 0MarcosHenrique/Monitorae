@@ -159,3 +159,46 @@ Identificadores e conteúdo (preparação, **não** garantem exactly-once):
   com caracteres de controle nunca chegam ao cabeçalho;
 - rodapé: `Evento: <UTC> UTC`, `Ref: …` e, se o envio ocorre **mais de 2 minutos** depois do evento, `[ATRASO] …`; sem URLs.
   O limite do canal é aplicado à mensagem, nunca ao rodapé.
+
+## 11. Runtime durável (01C.12B-3)
+
+**Ativação.** `ALERT_DELIVERY_MODE=inline` (padrão) mantém o envio inline do runner. `durable` é opt-in e **não está ativado
+no ambiente de desenvolvimento**. O runner lê só essa variável (`readAlertDeliveryMode`), então outra configuração inválida
+nunca derruba health checks.
+
+**Fluxo durável.** Na MESMA transação: status do monitor, incidente, `Alert` e `AlertDelivery` (canais sem configuração já nascem
+`SKIPPED`). Após o commit, `signalDeliveries()` (best-effort, nunca lança) acorda o dispatcher. O runner não chama provedor.
+Se a criação da entrega falha, tudo sofre rollback (sem intenção órfã).
+
+**Peças** (fábricas com injeção; sem efeito colateral no import):
+- `alertDispatcher`: ciclo de 20 s (+ sinal imediato): recupera claims vencidos → `ping` da fila → `claimDueWithinCapacity` →
+  enfileira só após o commit. Redis fora: nenhuma reserva, backoff exponencial (1 s → 30 s). Falha de enqueue: `releaseUnstarted`
+  (`infraFailures`+1, `attempts` intacto) e backoff. Ciclos sobrepostos são coalescidos.
+- Limite global: `pg_advisory_xact_lock` + contagem de `PROCESSING` numa transação curta antes de reivindicar (vale entre instâncias;
+  `ALERT_MAX_IN_FLIGHT`). Sem cotas por usuário/canal (12B-4).
+- Fila BullMQ `alert-deliveries`: `attempts:1`, retenção limitada, payload só `{deliveryId, claimToken}`. **ARC-10:** job id
+  `delivery-<deliveryId>-<claimToken>`: mesma reserva deduplica; nova reserva (mesmo `attempts`) gera job novo mesmo com job antigo
+  retido; job antigo executado depois de novo claim vira `STALE_CLAIM` pelo fencing. Perda total do Redis: leases vencem e o
+  dispatcher reivindica de novo.
+- `alertDeliveryWorker`: valida payload estrito, carrega (relógio do PG), confere status/token/lease/monitor ativo, `beginAttempt`
+  (recusa monitor inativo) e só então chama o notificador; finaliza por CAS. Mapeamento: ACCEPTED→SENT; PERMANENT→FAILED;
+  TRANSIENT→PENDING (retry fixo `ALERT_RETRY_DELAY_MS`); UNKNOWN→PENDING `OUTCOME_UNKNOWN`.
+- `alertDeliveryRuntime`: `start()` atômico/idempotente (falha parcial desfaz tudo); `stop()` idempotente: dispatcher → worker
+  (espera `ALERT_SHUTDOWN_GRACE_MS`, depois aborta o sinal e fecha à força) → fila. Prisma/publisher são do servidor.
+
+**Exclusão de monitor.** `DELETE` desativa e cancela, na mesma transação, as entregas não iniciadas (`CANCELLED`). Já iniciadas
+continuam; exclusão física durante o envio faz a finalização ser recusada sem exceção.
+
+**ARC-07 (SMTP).** O socket é criado por nós (exceto porta 465) e destruído no deadline/abort: sem conexões ou timers acumulados.
+O deadline continua `UNKNOWN`. Cancelar localmente não garante que a mensagem não tenha sido recebida.
+**ARC-08/09.** Telegram só é `ACCEPTED` com `{"ok":true}`; `ok:false` → PERMANENT; resposta inválida → UNKNOWN. `Retry-After`
+(header ou corpo) é capturado sanitizado e limitado a 3600 s em `retryAfterSec`; o worker ainda não o usa (12B-4).
+
+**Transição e rollback.** inline → durable: alertas históricos sem `AlertDelivery` nunca são reenviados; entregas já criadas
+continuam pendentes se voltar a `inline` (e voltam a ser processadas ao reativar `durable`). Rollback = `ALERT_DELIVERY_MODE=inline`.
+
+**Limites residuais.** (1) Entrega at-least-once: crash após aceite do provedor e antes da confirmação gera duplicata possível
+(mesma `Ref`/Message-ID). (2) SMTP na porta 465 (TLS implícito) não é cancelável pelo socket: limitado pelos timeouts de
+conexão/greeting/socket. (3) O trigger não permite `PROCESSING→SKIPPED`; `NOT_CONFIGURED` descoberto no worker termina `FAILED`
+com `lastErrorCode='NOT_CONFIGURED'` (correção futura: migration que permita essa transição). (4) Retry fixo, sem jitter/cotas/ordem
+(12B-4).

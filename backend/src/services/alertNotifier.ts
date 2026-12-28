@@ -1,4 +1,5 @@
 import type { Prisma } from '@prisma/client'
+import net from 'node:net'
 import nodemailer from 'nodemailer'
 import { prisma } from '../lib/prisma'
 import { logSafeError, WebhookConfigError, WebhookResponseError } from '../lib/safeLog'
@@ -54,7 +55,30 @@ const TELEGRAM_TOKEN = /^\d{3,20}:[A-Za-z0-9_-]{20,100}$/
 const TELEGRAM_CHAT = /^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,63})$/
 const ALERT_LIMITS = { deadlineMs: 10_000, connectTimeoutMs: 5_000, maxRedirects: 0, maxResponseBytes: 64 * 1024, maxDecodedBytes: 64 * 1024 } as const
 
-const postJson = async (url: string, payload: unknown, signal?: AbortSignal) => {
+/** Espera sugerida pelo provedor, só se for um número finito entre 0 e 1 hora (header `Retry-After` em segundos, ou `retry_after` do corpo JSON). */
+export const MAX_RETRY_AFTER_SEC = 3600
+export const parseRetryAfter = (headerValue: unknown, bodyValue: unknown): number | undefined => {
+  const header = Array.isArray(headerValue) ? headerValue[0] : headerValue
+  const fromHeader = typeof header === 'string' && /^\d{1,6}$/.test(header.trim()) ? Number(header.trim()) : undefined
+  const fromBody = typeof bodyValue === 'number' && Number.isFinite(bodyValue) ? Math.ceil(bodyValue) : undefined
+  const value = fromHeader ?? fromBody
+
+  return value !== undefined && value >= 0 && value <= MAX_RETRY_AFTER_SEC ? value : undefined
+}
+
+const parseJsonObject = (body: unknown): Record<string, unknown> | null => {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.isBuffer(body) ? body.toString('utf8') : String(body ?? ''))
+
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+type PostResult = { status: number; json: Record<string, unknown> | null }
+
+const postJson = async (url: string, payload: unknown, signal?: AbortSignal): Promise<PostResult> => {
   const response = await outboundHttp.request({
     url,
     method: 'POST',
@@ -66,11 +90,16 @@ const postJson = async (url: string, payload: unknown, signal?: AbortSignal) => 
     onBodyLimit: 'truncate',
   })
 
+  const json = parseJsonObject(response.body)
+
   if (response.status < 200 || response.status >= 300) {
-    throw new WebhookResponseError(response.status)
+    // Só um número validado e limitado sai daqui: nem headers completos nem o corpo da resposta são guardados.
+    const parameters = json?.parameters as { retry_after?: unknown } | undefined
+
+    throw new WebhookResponseError(response.status, parseRetryAfter(response.headers?.['retry-after'], json?.retry_after ?? parameters?.retry_after))
   }
 
-  return response.status
+  return { status: response.status, json }
 }
 
 export const resolveDiscordWebhook = (raw: string): string | null => {
@@ -101,7 +130,7 @@ const sendDiscordAlert = async (message: string, signal?: AbortSignal, delivery?
   // allowed_mentions vazio: o nome de um monitor (texto do usuário) não pode disparar @everyone/@here nem menções.
   const content = delivery ? buildDeliveryContent(message, delivery, 1900) : sanitizeAlertText(message, 1900)
 
-  return ACCEPTED(await postJson(target, { content, allowed_mentions: { parse: [] } }, signal))
+  return ACCEPTED((await postJson(target, { content, allowed_mentions: { parse: [] } }, signal)).status)
 }
 
 const sendTelegramAlert = async (message: string, signal?: AbortSignal, delivery?: DeliveryContext): Promise<DeliveryOutcome> => {
@@ -118,7 +147,14 @@ const sendTelegramAlert = async (message: string, signal?: AbortSignal, delivery
 
   const text = delivery ? buildDeliveryContent(message, delivery, 4000) : sanitizeAlertText(message, 4000)
 
-  return ACCEPTED(await postJson(`https://api.telegram.org/bot${token}/sendMessage`, { chat_id: chatId, text }, signal))
+  const { status, json } = await postJson(`https://api.telegram.org/bot${token}/sendMessage`, { chat_id: chatId, text }, signal)
+
+  // ARC-08: o Telegram responde 200 com `{"ok": true, ...}`; só isso é aceitação. `ok: false` é recusa semântica; um corpo
+  // que não é JSON (ou sem `ok`) não prova nada: o resultado é desconhecido, nunca sucesso.
+  if (json?.ok === true) return ACCEPTED(status)
+  if (json?.ok === false) return { kind: 'PERMANENT', code: 'TELEGRAM_NOT_OK', httpStatus: status }
+
+  return { kind: 'UNKNOWN', code: 'TELEGRAM_RESPONSE_INVALID' }
 }
 
 /** Falha de entrega por prazo (sem host, usuário nem texto do servidor). */
@@ -163,10 +199,15 @@ const sendEmailAlert = async (message: string, signal?: AbortSignal, delivery?: 
   }
 
   const phase = { dataStarted: false }
+  // ARC-07: o socket é NOSSO (ainda sem conexão; o nodemailer o conecta e, no STARTTLS, o promove a TLS por cima dele). Assim o
+  // prazo/abort DESTRÓI a conexão de verdade em vez de só ignorar a Promise. Na porta 465 (TLS implícito) o nodemailer cria o
+  // próprio socket TLS e não há como alcançá-lo: lá o encerramento depende dos prazos de conexão/greeting/socket.
+  const socket = port === 465 ? undefined : new net.Socket()
   const transporter = nodemailer.createTransport({
     host,
     port,
     secure: port === 465,
+    ...(socket ? { socket } : {}),
     auth: {
       user,
       pass,
@@ -214,8 +255,12 @@ const sendEmailAlert = async (message: string, signal?: AbortSignal, delivery?: 
 
     return ACCEPTED()
   } catch (error) {
-    // O prazo geral (withDeadline) NÃO vira evidência de "nada entregue": o nodemailer segue em segundo plano e pode concluir o envio.
+    // O prazo geral (withDeadline) NÃO vira evidência de "nada entregue": o provedor pode ter recebido o corpo antes de a
+    // conexão ser destruída, então o resultado continua UNKNOWN. Destruir o socket impede que o envio continue em segundo plano
+    // (e que uma resposta tardia vire aceitação silenciosa), mas não desfaz uma mensagem que o provedor já recebeu.
     if (error && typeof error === 'object' && !(error instanceof EmailDeliveryTimeoutError)) (error as Record<symbol, unknown>)[SMTP_DATA_STARTED] = phase.dataStarted
+
+    socket?.destroy()
 
     throw error
   } finally {
@@ -236,7 +281,7 @@ const sendAlert = async (channel: AlertChannel, message: string, signal?: AbortS
 }
 
 const webhookErrors = {
-  isResponseError: (error: unknown) => (error instanceof WebhookResponseError ? error.httpStatus : null),
+  isResponseError: (error: unknown) => (error instanceof WebhookResponseError ? { status: error.httpStatus, retryAfterSec: error.retryAfterSec } : null),
   isConfigError: (error: unknown) => error instanceof WebhookConfigError,
 }
 
