@@ -6,16 +6,16 @@ import { LIMITS } from '../security/limits'
 import { outboundHttp } from '../security/outboundHttp'
 import { sanitizeAlertText } from './alertMessages'
 
-type AlertType = 'DOWN' | 'UP_AGAIN' | 'HIGH_LATENCY' | 'SSL_EXPIRING'
-type AlertChannel = 'EMAIL' | 'DISCORD' | 'TELEGRAM'
+export type AlertType = 'DOWN' | 'UP_AGAIN' | 'HIGH_LATENCY' | 'SSL_EXPIRING'
+export type AlertChannel = 'EMAIL' | 'DISCORD' | 'TELEGRAM'
 
-type AlertInput = {
+export type AlertInput = {
   endpointId: string
   type: AlertType
   message: string
 }
 
-const getConfiguredChannels = (): AlertChannel[] => {
+export const getConfiguredChannels = (): AlertChannel[] => {
   const raw = process.env.ALERT_CHANNELS || ''
 
   return raw
@@ -24,6 +24,16 @@ const getConfiguredChannels = (): AlertChannel[] => {
     .filter((channel): channel is AlertChannel =>
       ['EMAIL', 'DISCORD', 'TELEGRAM'].includes(channel),
     )
+}
+
+/** O operador configurou tudo o que o canal exige? (mesmas condições em que `sendXAlert` devolve `false` sem tentar enviar.) */
+export const isChannelConfigured = (channel: AlertChannel): boolean => {
+  const env = process.env
+
+  if (channel === 'DISCORD') return Boolean(env.DISCORD_WEBHOOK_URL)
+  if (channel === 'TELEGRAM') return Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID)
+
+  return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS && env.ALERT_EMAIL_FROM && env.ALERT_EMAIL_TO)
 }
 
 /**
