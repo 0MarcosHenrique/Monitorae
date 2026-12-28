@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import Redis from 'ioredis'
 import { backendDir, cleanEnv } from './childProcess'
+import { assertDisposableDatabase, assertDisposableRedis } from './isolation'
 
 export const dockerAvailable = () => spawnSync('docker', ['info'], { encoding: 'utf8' }).status === 0
 
@@ -55,15 +56,7 @@ export type TestInfra = {
   cleanup: () => void
 }
 
-/** Recusa qualquer banco que não seja claramente o descartável deste teste. */
-export const assertDisposableDatabase = (databaseUrl: string) => {
-  const url = new URL(databaseUrl)
-  const database = url.pathname.replace(/^\//, '')
-
-  if (!['127.0.0.1', 'localhost'].includes(url.hostname) || !database.startsWith('monitorae_test_') || ['5432', '5433'].includes(url.port)) {
-    throw new Error('Refusing to run: DATABASE_URL is not a disposable test database.')
-  }
-}
+export { assertDisposableDatabase, assertDisposableRedis }
 
 export const startTestInfra = async (): Promise<TestInfra> => {
   const suffix = randomBytes(4).toString('hex')

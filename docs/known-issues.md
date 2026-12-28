@@ -5,7 +5,9 @@ work and are tracked here so they are not lost.
 
 ## REL-05: Obsolete scheduled jobs in BullMQ
 
-- **Severity:** medium (reliability). **Status:** confirmed, not fixed.
+- **Status: FIXED in Security 01C.6** (see `docs/ssrf-destination-policy.md`, section 12). Kept below as history.
+- **Severity (at the time):** medium (reliability), later escalated: it let a user exceed the contracted check frequency.
+- **Original status:** confirmed, not fixed.
 - **Where:** `backend/src/workers/scheduler.ts`, `removeEndpointJob()`.
 - **Evidence:** the function looks the job up with `repeatableJobs.find((job) => job.id === jobId)`, but
   `Queue.getRepeatableJobs()` in the installed BullMQ (5.78.0) returns objects with `key`, `name`, `every`,

@@ -6,11 +6,12 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
-    "test": "tsx --test tests/**/*.test.ts",
+    "test": "tsx --import ./tests/helpers/isolationPreload.ts --test --test-concurrency=2 tests/**/*.test.ts",
     "start": "node dist/server.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
-    "prisma:deploy": "prisma migrate deploy",
+    "prisma:deploy": "node scripts/migration-guard.js deploy-disabled",
+    "db:check": "node scripts/migration-guard.js check",
     "prisma:seed": "prisma db seed"
   },
   "dependencies": {

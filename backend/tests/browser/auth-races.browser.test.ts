@@ -16,6 +16,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import { after, before, describe, it } from 'node:test'
 import Redis from 'ioredis'
 import ts from 'typescript'
@@ -35,16 +36,31 @@ const BROWSER_CANDIDATES = [
 const browserPath = BROWSER_CANDIDATES.find((p) => existsSync(p))
 const skip = (!dockerAvailable() && 'Docker daemon not available') || (!browserPath && 'no Chromium-based browser found (set MONITORAE_BROWSER)') || false
 
-const PAGE_PORT = 3101
-const PROXY_PORT = 3102
-const ORIGIN = `http://localhost:${PAGE_PORT}`
-const API = `http://localhost:${PROXY_PORT}`
+/**
+ * Portas: alocadas livres no `before` (nunca fixas), para que duas execuções da suíte ao mesmo tempo (ou um processo de
+ * terceiros ocupando 3101/3102) não colidam. ORIGIN/API são conhecidos só depois disso.
+ */
+let PAGE_PORT = 0
+let PROXY_PORT = 0
+let ORIGIN = ''
+let API = ''
+const reservePort = () =>
+  new Promise<number>((resolve, reject) => {
+    const probe = net.createServer()
+
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address() as net.AddressInfo
+
+      probe.close(() => resolve(port))
+    })
+  })
 const PASSWORD = 'correct horse battery'
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const sha = (value: string) => createHash('sha256').update(value).digest('hex')
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-type Hold = { mode: 'request' | 'response' | 'body'; match: (method: string, url: string) => boolean; gate: Promise<void> }
+type Hold = { mode: 'request' | 'response' | 'body'; match: (method: string, url: string) => boolean; gate: Promise<void>; captured: () => void }
 
 const startProxy = async (backendPort: number) => {
   const holds: Hold[] = []
@@ -68,6 +84,7 @@ const startProxy = async (backendPort: number) => {
               res.writeHead(upRes.statusCode ?? 500, { ...upRes.headers, connection: 'close' })
               res.end(Buffer.concat(out))
             }
+            hold?.captured() // a resposta chegou do backend (o servidor JÁ executou) e fica retida a partir daqui
             if (hold?.mode === 'body') {
               res.writeHead(upRes.statusCode ?? 500, { ...upRes.headers, connection: 'close' })
               res.flushHeaders()
@@ -79,7 +96,10 @@ const startProxy = async (backendPort: number) => {
         up.on('error', () => res.destroy())
         up.end(body)
       }
-      if (hold?.mode === 'request') void hold.gate.then(forward)
+      if (hold?.mode === 'request') {
+        hold.captured()
+        void hold.gate.then(forward)
+      }
       else forward()
     })
   })
@@ -91,8 +111,11 @@ const startProxy = async (backendPort: number) => {
     /** Retém a próxima requisição (ou resposta) que casar; devolve a função que a libera. */
     hold: (mode: Hold['mode'], match: Hold['match']) => {
       let release!: () => void
-      holds.push({ mode, match, gate: new Promise<void>((resolve) => (release = resolve)) })
-      return release
+      let captured!: () => void
+      const heldPromise = new Promise<void>((resolve) => (captured = resolve))
+      holds.push({ mode, match, gate: new Promise<void>((resolve) => (release = resolve)), captured })
+      // `release()` libera; `release.captured` resolve quando a requisição/resposta retida chegou ao proxy (condição observável).
+      return Object.assign(release, { captured: heldPromise })
     },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   }
@@ -118,6 +141,10 @@ let bob: { email: string; id: string }
 
 before(async () => {
   if (skip) return
+  PAGE_PORT = await reservePort()
+  PROXY_PORT = await reservePort()
+  ORIGIN = `http://localhost:${PAGE_PORT}`
+  API = `http://localhost:${PROXY_PORT}`
   infra = await startTestInfra()
   Object.assign(process.env, {
     NODE_ENV: 'test',
@@ -277,12 +304,12 @@ describe('real browser: auth races (real api.ts client, real backend, disposable
     await admin.flushdb() // a sessão antiga expira/é revogada: qualquer requisição antiga recebe 401
     const release = proxy.hold('request', (m, u) => m === 'GET' && u.startsWith('/api/endpoints'))
     await startBackground(tab1, 'old', `a.apiFetch('/api/endpoints').then(r=>({status:r.status}))`) // sai com o cookie ANTIGO e fica retida
-    await sleep(200)
+    await release.captured // retida no proxy (condição observável, não tempo fixo)
     assert.deepEqual(await login(tab2, bob.email), { status: 200 })
     assert.equal(await userOfCookie(ctx), 'bob')
 
     release()
-    await sleep(400)
+    await result(tab1, 'old') // espera a resposta retida ser entregue (condição, não tempo fixo)
 
     assert.equal(await userOfCookie(ctx), 'bob', 'the late 401 must not touch the new cookie')
     assert.deepEqual(await me(tab2), { status: 200, user: 'bob' })
@@ -298,7 +325,7 @@ describe('real browser: auth races (real api.ts client, real backend, disposable
     await admin.flushdb() // expiração durante a requisição
     const release = proxy.hold('response', (m, u) => m === 'GET' && u.startsWith('/api/auth/me'))
     await startBackground(tab, 'stale', `fetch('${API}/api/auth/me',{credentials:'include'}).then(r=>({status:r.status}))`)
-    await sleep(300) // o servidor já respondeu 401; a resposta está retida
+    await release.captured // retida no proxy (condição observável, não tempo fixo)
     assert.deepEqual(await login(tab, alice.email), { status: 200 })
     const fresh = await userOfCookie(ctx)
     assert.equal(fresh, 'alice')
@@ -321,13 +348,13 @@ describe('real browser: auth races (real api.ts client, real backend, disposable
 
     const release = proxy.hold('response', isLogout)
     await startBackground(tab1, 'lo', `a.runAuthTransition(async (signal)=>{ const r = await a.apiFetch('/api/auth/logout',{method:'POST',signal}); if (r.ok) a.markAuthChanged(null); return {status:r.status} })`)
-    await sleep(300) // o logout já executou no servidor; a resposta está retida
+    await release.captured // retida no proxy (condição observável, não tempo fixo)
     await startBackground(tab2, 'li', loginBody(bob.email))
     await sleep(400)
     assert.equal(await liveSessionCount(), 0, 'the login has not even been sent: it is waiting for the lock')
 
     release()
-    await sleep(800)
+    await Promise.all([result(tab1, 'lo'), result(tab2, 'li')]) // `result` aguarda a promessa do fluxo: não depende de tempo fixo
 
     assert.deepEqual(await result(tab1, 'lo'), { status: 200 })
     assert.deepEqual(await result(tab2, 'li'), { status: 200 })
@@ -348,12 +375,12 @@ describe('real browser: auth races (real api.ts client, real backend, disposable
 
     const release = proxy.hold('response', isLogout)
     await startBackground(tab1, 'lo', `a.runAuthTransition(async (signal)=>{ const r = await a.apiFetch('/api/auth/logout',{method:'POST',signal}); if (r.ok) a.markAuthChanged(null); return {status:r.status} })`)
-    await sleep(300)
+    await release.captured // retida no proxy (condição observável, não tempo fixo)
     assert.deepEqual(await login(tab2, bob.email), { status: 200 })
     assert.equal(await userOfCookie(ctx), 'bob')
 
     release()
-    await sleep(500)
+    await result(tab1, 'lo')
 
     // Sem exclusão entre abas nada impede o Set-Cookie atrasado do logout. O que se garante é segurança, não ordem:
     assert.equal(await userOfCookie(ctx), 'none', 'known limit: the explicit logout response, delivered late, clears the cookie')
@@ -369,13 +396,13 @@ describe('real browser: auth races (real api.ts client, real backend, disposable
 
     const release = proxy.hold('response', isLogin)
     await startBackground(tab1, 'la', loginBody(alice.email))
-    await sleep(400) // alice executou primeiro; a resposta dela está retida
+    await release.captured // retida no proxy (condição observável, não tempo fixo)
     await startBackground(tab2, 'lb', loginBody(bob.email))
     await sleep(300)
     assert.equal(await liveSessionCount(), 1, 'bob has not been sent yet: he waits for the lock')
 
     release()
-    await sleep(900)
+    await Promise.all([result(tab1, 'la'), result(tab2, 'lb')])
 
     assert.deepEqual(await result(tab1, 'la'), { status: 200 })
     assert.deepEqual(await result(tab2, 'lb'), { status: 200 })
@@ -392,11 +419,11 @@ describe('real browser: auth races (real api.ts client, real backend, disposable
 
     const release = proxy.hold('response', isLogin)
     await startBackground(tab1, 'la', loginBody(alice.email))
-    await sleep(400)
+    await release.captured // retida no proxy (condição observável, não tempo fixo)
     assert.deepEqual(await login(tab2, bob.email), { status: 200 })
     assert.equal(await userOfCookie(ctx), 'bob')
     release()
-    await sleep(500)
+    await result(tab1, 'la')
 
     assert.equal(await userOfCookie(ctx), 'alice', 'known limit: the late alice response won the cookie')
     assert.deepEqual(await me(tab2), { status: 200, user: 'alice' }, 'the effective identity is read from /me, not from tab 2 JS state')
@@ -482,7 +509,7 @@ describe('01B.11 real browser: time budget inside the lock, abort semantics and 
     const loginsBefore = proxy.seen.filter((l) => l === 'POST /api/auth/login').length
 
     await startShort(tab1, 'a', shortLoginBody(alice.email))
-    await sleep(100)
+    await release.captured // retida no proxy (condição observável, não tempo fixo)
     await startShort(tab2, 'b', shortLoginBody(bob.email))
     await sleep(3500)
 
@@ -536,7 +563,7 @@ describe('01B.11 real browser: time budget inside the lock, abort semantics and 
     const release = proxy.hold('response', isLogin)
 
     await startShort(tab, 'a', shortLoginBody(alice.email))
-    await sleep(2500)
+    await release.captured // retida no proxy (condição observável, não tempo fixo)
 
     assert.equal((await result(tab, 'a')).err, 'AbortError')
     assert.equal(logins() - before, 1, 'sent once, never repeated automatically')
@@ -592,7 +619,7 @@ describe('01B.11 real browser: time budget inside the lock, abort semantics and 
     const release = proxy.hold('body', isLogin)
 
     await startShort(tab, 'a', shortLoginBody(alice.email))
-    await sleep(2500)
+    await release.captured // retida no proxy (condição observável, não tempo fixo)
 
     assert.equal((await result(tab, 'a')).err, 'AbortError')
     assert.equal(await userOfCookie(ctx), 'alice', 'the Set-Cookie came with the headers, before the abort')

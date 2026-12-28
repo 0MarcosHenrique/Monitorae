@@ -41,7 +41,9 @@ model Endpoint {
   alerts               Alert[]
   alertRules           AlertRule[]
   incidents            Incident[]
+  alertDeliveries      AlertDelivery[]
 
+  @@unique([id, userId]) // alvo da FK composta de AlertDelivery: a entrega só aponta para um monitor DO MESMO usuário
   @@index([userId])
 }
 
@@ -69,7 +71,9 @@ model Alert {
   sent       Boolean  @default(false)
   sentAt     DateTime?
   createdAt  DateTime @default(now())
+  deliveries AlertDelivery[]
 
+  @@unique([id, endpointId, channel]) // alvo da FK composta de AlertDelivery: mesmo monitor e mesmo canal do alerta
   @@index([endpointId])
 }
 
@@ -98,4 +102,47 @@ model Incident {
   duration     Int?
 
   @@index([endpointId])
+}
+
+/// Entrega durável de um alerta por um canal (01C.12B-1). PostgreSQL é a fonte de verdade; `Alert.sent/sentAt` é só um
+/// espelho de compatibilidade. Alertas históricos NÃO têm linha aqui (ficam "legados" e nunca são reenviados).
+/// Constraints que o Prisma não modela (CHECKs, gatilho de transições, índices parciais) vivem em
+/// migrations/20261228000000_add_alert_delivery/migration.sql.
+model AlertDelivery {
+  id               String    @id @default(uuid())
+  alertId          String
+  /// Redundantes de propósito: as FKs compostas garantem que coincidem com o alerta (endpointId, channel) e que o monitor
+  /// pertence ao usuário (userId). Evitam joins no despachante e permitem limites por usuário.
+  endpointId       String
+  userId           String
+  channel          String // EMAIL, DISCORD, TELEGRAM (CHECK no banco)
+  /// Reservado para canais por usuário; sem uso nesta etapa (sempre NULL).
+  channelRef       String?
+  /// Ordem monotônica de criação (BIGSERIAL). Serializar como string na API; nunca expor BigInt em JSON.
+  seq              BigInt    @unique @default(autoincrement())
+  status           String    @default("PENDING") // PENDING PROCESSING SENT FAILED SKIPPED CANCELLED
+  /// Tentativas EFETIVAS: incrementa só quando o direito de iniciar a entrega é adquirido (beginAttempt).
+  attempts         Int       @default(0)
+  maxAttempts      Int       @default(6)
+  /// Reservas perdidas ANTES de iniciar a entrega (claim expirado, enqueue que falhou). Não consomem `attempts`.
+  infraFailures    Int       @default(0)
+  nextAttemptAt    DateTime  @default(now())
+  lastAttemptAt    DateTime?
+  /// Preenchido quando a tentativa do claim atual começou: a chamada externa pode ter acontecido.
+  attemptStartedAt DateTime?
+  lastErrorCode    String?
+  lastHttpStatus   Int?
+  claimToken       String?
+  claimedBy        String?
+  claimExpiresAt   DateTime?
+  sentAt           DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  alert    Alert    @relation(fields: [alertId, endpointId, channel], references: [id, endpointId, channel], onDelete: Cascade)
+  endpoint Endpoint @relation(fields: [endpointId, userId], references: [id, userId], onDelete: Cascade)
+
+  @@unique([alertId, channel])
+  @@index([endpointId, channel, seq])
+  @@index([userId, status])
 }

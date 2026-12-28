@@ -104,12 +104,12 @@ export function EndpointEditForm({ endpoint, onCancel, onSaved }: EndpointEditFo
 
         <label>
           <span>Interval</span>
-          <input name="interval" type="number" min={10} step={5} defaultValue={endpoint.interval} required />
+          <input name="interval" type="number" min={30} max={86400} step={5} defaultValue={endpoint.interval} required />
         </label>
 
         <label>
           <span>Timeout</span>
-          <input name="timeout" type="number" min={1000} step={500} defaultValue={endpoint.timeout} required />
+          <input name="timeout" type="number" min={1000} max={30000} step={500} defaultValue={endpoint.timeout} required />
         </label>
 
         <label className="field-wide">

@@ -162,7 +162,44 @@ const fakeEndpoint = {
   interval: 60,
 }
 
+const runPrisma = (args: string[], databaseUrl: string) => {
+  return new Promise<{ code: number | null; output: string }>((resolve) => {
+    const child = spawn(process.execPath, [require.resolve('prisma/build/index.js'), ...args], { cwd: backendDir, env: cleanEnv({ DATABASE_URL: databaseUrl }) })
+    let output = ''
+
+    child.stdout.on('data', (chunk) => (output += chunk))
+    child.stderr.on('data', (chunk) => (output += chunk))
+    child.on('close', (code) => resolve({ code, output }))
+  })
+}
+
+const scratchDatabaseUrl = () => `postgresql://testuser:${pgPassword}@127.0.0.1:${pgPort}/monitorae_scratch`
+
+/**
+ * 01C.9: o agendador só agenda monitores que existem e estão ativos (releitura após o upsert, como na API real). Estes testes
+ * exercitam o agendador real no Redis autenticado, então o monitor precisa estar gravado no Postgres descartável (as
+ * migrations são idempotentes; o teste "applies the migrations" abaixo continua valendo).
+ */
+const persistFakeEndpoint = async () => {
+  const migrated = await runPrisma(['migrate', 'deploy'], scratchDatabaseUrl())
+
+  assert.equal(migrated.code, 0, migrated.output)
+
+  const { prisma } = await import('../src/lib/prisma')
+  const user = await prisma.user.upsert({ where: { email: 'infra-scheduler@example.test' }, update: {}, create: { email: 'infra-scheduler@example.test', name: 'infra', slug: 'infra-scheduler' } })
+
+  await prisma.endpoint.upsert({
+    where: { id: fakeEndpoint.id },
+    update: { isActive: true, interval: fakeEndpoint.interval },
+    create: { id: fakeEndpoint.id, userId: user.id, name: 'infra scheduler', url: 'http://example.com/health', expectedStatus: [200], interval: fakeEndpoint.interval, timeout: 5000 },
+  })
+}
+
 describe('application Redis consumers use the authenticated configuration', { skip }, () => {
+  after(async () => {
+    await (await import('../src/lib/prisma')).prisma.$disconnect()
+  })
+
   before(() => {
     process.env.AUTH_TOKEN_SECRET = authSecret
     process.env.DATABASE_URL = `postgresql://testuser:${pgPassword}@127.0.0.1:${pgPort}/monitorae_scratch`
@@ -207,60 +244,40 @@ describe('application Redis consumers use the authenticated configuration', { sk
     }
   })
 
-  it('the real scheduler creates a repeatable job on the authenticated Redis', async () => {
+  it('the real scheduler creates ONE scheduler (repeatable job) on the authenticated Redis', async () => {
     const { addEndpointJob } = await import('../src/workers/scheduler')
     const { healthCheckQueue } = await import('../src/workers/healthCheckQueue')
 
+    await persistFakeEndpoint()
+    await addEndpointJob(fakeEndpoint as never)
+
+    const jobs = await healthCheckQueue.getRepeatableJobs()
+
+    assert.equal(jobs.length, 1)
+    assert.equal(jobs[0].every, '60000')
+
+    await healthCheckQueue.removeJobScheduler(jobs[0].key)
+  })
+
+  // REL-05 (corrigido no 01C.6): antes o teste era `todo`, porque removeEndpointJob() filtrava por `job.id`, que o BullMQ
+  // não devolve, e nunca removia nada.
+  it('removeEndpointJob removes the repeatable job', async () => {
+    const { addEndpointJob, removeEndpointJob } = await import('../src/workers/scheduler')
+    const { healthCheckQueue } = await import('../src/workers/healthCheckQueue')
+
     try {
+      await persistFakeEndpoint()
       await addEndpointJob(fakeEndpoint as never)
-
-      const jobs = await healthCheckQueue.getRepeatableJobs()
-
-      assert.equal(jobs.length, 1)
-      assert.equal(jobs[0].every, '60000')
-
-      await healthCheckQueue.removeRepeatableByKey(jobs[0].key)
+      assert.equal((await healthCheckQueue.getRepeatableJobs()).length, 1)
+      await removeEndpointJob(fakeEndpoint.id)
+      assert.equal((await healthCheckQueue.getRepeatableJobs()).length, 0)
     } finally {
       await healthCheckQueue.close()
     }
   })
-
-  // PREEXISTENTE, fora do escopo do 01A: getRepeatableJobs() do BullMQ instalado não devolve `id`,
-  // então removeEndpointJob() (que filtra por job.id) nunca encontra o job e não remove nada.
-  it(
-    'removeEndpointJob removes the repeatable job',
-    { todo: 'known pre-existing bug: scheduler.removeEndpointJob never matches (BullMQ returns no id)' },
-    async () => {
-      const { addEndpointJob, removeEndpointJob } = await import('../src/workers/scheduler')
-      const { healthCheckQueue } = await import('../src/workers/healthCheckQueue')
-
-      try {
-        await addEndpointJob(fakeEndpoint as never)
-        await removeEndpointJob(fakeEndpoint.id)
-        assert.equal((await healthCheckQueue.getRepeatableJobs()).length, 0)
-      } finally {
-        for (const job of await healthCheckQueue.getRepeatableJobs()) {
-          await healthCheckQueue.removeRepeatableByKey(job.key)
-        }
-
-        await healthCheckQueue.close()
-      }
-    },
-  )
 })
 
 describe('disposable PostgreSQL', { skip }, () => {
-  const runPrisma = (args: string[], databaseUrl: string) => {
-    return new Promise<{ code: number | null; output: string }>((resolve) => {
-      const child = spawn(process.execPath, [require.resolve('prisma/build/index.js'), ...args], { cwd: backendDir, env: cleanEnv({ DATABASE_URL: databaseUrl }) })
-      let output = ''
-
-      child.stdout.on('data', (chunk) => (output += chunk))
-      child.stderr.on('data', (chunk) => (output += chunk))
-      child.on('close', (code) => resolve({ code, output }))
-    })
-  }
-
   it('applies the migrations with the configured credentials', async () => {
     const result = await runPrisma(['migrate', 'deploy'], `postgresql://testuser:${pgPassword}@127.0.0.1:${pgPort}/monitorae_scratch`)
 

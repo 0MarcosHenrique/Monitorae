@@ -86,7 +86,7 @@ const register = async (client = new Client()) => {
   return { client, email, user: response.json().data.user as { id: string } }
 }
 
-const endpointPayload = (name = 'My endpoint') => ({ name, url: 'http://127.0.0.1:9/health', interval: 60 })
+const endpointPayload = (name = 'My endpoint') => ({ name, url: 'https://api.example.com/health', interval: 60 })
 
 const setCookies = (response: { headers: Record<string, unknown> }) => [response.headers['set-cookie'] ?? []].flat() as string[]
 

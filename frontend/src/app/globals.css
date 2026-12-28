@@ -469,7 +469,7 @@ h1 {
 }
 
 .list-row strong {
-  color: #263544;
+  color: var(--text-soft);
   font-size: 0.92rem;
 }
 
@@ -508,6 +508,16 @@ h1 {
 .mini-badge.pending {
   background: #fef3c7;
   color: #92400e;
+}
+
+.mini-badge.retry {
+  background: #e0f2fe;
+  color: #075985;
+}
+
+.mini-badge.neutral {
+  background: #e2e8f0;
+  color: #334155;
 }
 
 .metric-grid {

@@ -1,4 +1,5 @@
 import { isAxiosError } from 'axios'
+import { OutboundHttpError } from '../security/outboundHttp'
 
 /**
  * Sanitização centralizada de logs.
@@ -25,7 +26,40 @@ const safeName = (value: unknown) => {
   return typeof value === 'string' && SAFE_NAME.test(value) ? value : undefined
 }
 
+/** Webhook de alerta respondeu com status fora de 2xx (só o status é guardado). */
+export class WebhookResponseError extends Error {
+  /** `retryAfterSec`: espera sugerida pelo provedor, já validada e limitada (nunca o header cru). */
+  constructor(readonly httpStatus: number, readonly retryAfterSec?: number) {
+    super('Webhook responded with an error status')
+    this.name = 'WebhookResponseError'
+  }
+}
+
+/** Destino de alerta mal configurado ou fora da política do canal (nada da configuração entra na mensagem). */
+export class WebhookConfigError extends Error {
+  constructor() {
+    super('Alert destination is not allowed')
+    this.name = 'WebhookConfigError'
+  }
+}
+
 export const describeError = (error: unknown): SafeErrorInfo => {
+  if (error instanceof OutboundHttpError) {
+    return { errorType: 'OutboundHttpError', category: error.code === 'TIMEOUT' ? 'timeout' : 'network', code: error.code }
+  }
+
+  if (error instanceof WebhookResponseError) {
+    return { errorType: 'WebhookResponseError', category: 'http_response', httpStatus: error.httpStatus }
+  }
+
+  if (error instanceof WebhookConfigError) {
+    return { errorType: 'WebhookConfigError', category: 'internal', code: 'WEBHOOK_NOT_ALLOWED' }
+  }
+
+  if (error instanceof Error && error.name === 'EmailDeliveryTimeoutError') {
+    return { errorType: 'EmailDeliveryTimeoutError', category: 'timeout', code: 'EMAIL_DEADLINE' }
+  }
+
   if (isAxiosError(error)) {
     const code = safeCode(error.code)
     const httpStatus = typeof error.response?.status === 'number' ? error.response.status : undefined

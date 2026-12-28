@@ -4,7 +4,8 @@
  */
 import type { FastifyInstance } from 'fastify'
 import Redis from 'ioredis'
-import { assertDisposableDatabase, startTestInfra, TestInfra } from './testInfra'
+import { assertDisposableDatabase, assertDisposableRedis, assertNoEarlyClients } from './isolation'
+import { startTestInfra, TestInfra } from './testInfra'
 
 export const ORIGIN = 'http://localhost:3000'
 export const SESSION_COOKIE = 'monitorae_session'
@@ -79,8 +80,12 @@ export type TestApp = {
 let counter = 0
 
 export const startTestApp = async (): Promise<TestApp> => {
+  assertNoEarlyClients() // antes de subir qualquer infraestrutura e de qualquer consulta
+
   const infra = await startTestInfra()
+
   assertDisposableDatabase(infra.databaseUrl)
+  assertDisposableRedis(infra.redisUrl)
 
   Object.assign(process.env, {
     NODE_ENV: 'test',

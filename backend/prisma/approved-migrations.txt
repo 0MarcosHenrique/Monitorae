@@ -1,0 +1,7 @@
+# Migrations que o fluxo MANUAL (docker compose --profile migrate run --rm migrate) pode aplicar.
+# Uma migration só entra aqui depois de revisada e aprovada. A inicialização do backend nunca aplica nada.
+20260606000000_init
+20260606010000_add_user_password_hash
+20261228000000_add_alert_delivery
+20261229000000_harden_alert_delivery_guard
+20261230000000_allow_skipped_not_configured
