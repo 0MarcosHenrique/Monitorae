@@ -130,3 +130,32 @@ catálogos do PostgreSQL e `migrate diff`; B3 remove cada invariante do SQL e pr
 2. Recriar o backend com o compose novo: `docker compose up -d backend` (passa a rodar `db:check`, que recusará iniciar com a migration pendente — esperado).
 3. `docker compose --profile migrate run --rm -e MIGRATE_CONFIRM=apply:postgres:5432/<banco> migrate`.
 4. `docker compose up -d backend` de novo; o `db:check` deve liberar a inicialização.
+
+## 10. Notificador estruturado (01C.12B-2)
+
+`attemptDelivery(channel, message, { signal?, delivery? })` em `alertNotifier.ts` devolve um `DeliveryOutcome` e nunca lança.
+`deliverAlert` virou um adaptador booleano (`true` só para `ACCEPTED`) e o fluxo inline (runner) continua exatamente o mesmo:
+sem `delivery` o conteúdo enviado é idêntico ao anterior. Nada cria `AlertDelivery`; não há dispatcher, fila nem worker.
+
+| Resultado | Quando | Efeito futuro (12B-3) |
+| --- | --- | --- |
+| `ACCEPTED` | HTTP 2xx / SMTP 2xx | `completeSent` |
+| `TRANSIENT` | HTTP 408/425/429/5xx; SMTP 4xx; DNS/conexão/TLS que falharam **antes** de enviar; erro de rede SMTP antes do DATA | `completeRetry` |
+| `PERMANENT` | HTTP 400/401/403/404/410 e demais 4xx/3xx; SMTP 5xx, EAUTH, EENVELOPE; política SSRF/redirect/destino; webhook ou token fora do formato | `completeFailed` |
+| `NOT_CONFIGURED` | canal sem configuração (nada é tentado, nada é logado) | `SKIPPED` |
+| `UNKNOWN` | timeout/abort/resposta ilegível **depois** de a requisição sair; SMTP: queda depois do DATA ou prazo geral | tentativa já contada; pode duplicar (`OUTCOME_UNKNOWN`) |
+
+Códigos: `[A-Z0-9_]{1,64}` (mesmo formato de `AlertDelivery.lastErrorCode`) e `httpStatus` 100–599. O resultado nunca guarda mensagem
+de erro, URL, token, credencial SMTP nem corpo de resposta.
+
+Evidência SMTP: o nodemailer reporta toda queda como `ECONNECTION`/`CONN`, sem a fase. O notificador observa (sem registrar nada)
+se o `DATA` ou o corpo começou a ser transmitido e anexa essa evidência ao erro; sem evidência, assume-se que **pode** ter sido
+entregue (`UNKNOWN`). O prazo geral (`withDeadline`) é sempre `UNKNOWN`: o nodemailer continua em segundo plano e pode concluir.
+
+Identificadores e conteúdo (preparação, **não** garantem exactly-once):
+
+- `deliveryRef(id)`: referência curta e estável (`7F3A-9C21`) derivada do id da entrega, no rodapé de Discord/Telegram/e-mail;
+- `smtpMessageId(id, from)`: `<monitorae-delivery.<id>@<domínio do remetente>>`, o mesmo em todas as tentativas; ids ou remetentes
+  com caracteres de controle nunca chegam ao cabeçalho;
+- rodapé: `Evento: <UTC> UTC`, `Ref: …` e, se o envio ocorre **mais de 2 minutos** depois do evento, `[ATRASO] …`; sem URLs.
+  O limite do canal é aplicado à mensagem, nunca ao rodapé.

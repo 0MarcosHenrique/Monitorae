@@ -4,7 +4,10 @@ import { prisma } from '../lib/prisma'
 import { logSafeError, WebhookConfigError, WebhookResponseError } from '../lib/safeLog'
 import { LIMITS } from '../security/limits'
 import { outboundHttp } from '../security/outboundHttp'
-import { sanitizeAlertText } from './alertMessages'
+import { MAX_ALERT_LENGTH, sanitizeAlertText } from './alertMessages'
+import { ACCEPTED, buildDeliveryContent, classifyError, isAccepted, NOT_CONFIGURED, SMTP_DATA_STARTED, smtpMessageId, type DeliveryContext, type DeliveryOutcome } from './alertDeliveryOutcome'
+
+export type { DeliveryOutcome } from './alertDeliveryOutcome'
 
 export type AlertType = 'DOWN' | 'UP_AGAIN' | 'HIGH_LATENCY' | 'SSL_EXPIRING'
 export type AlertChannel = 'EMAIL' | 'DISCORD' | 'TELEGRAM'
@@ -66,6 +69,8 @@ const postJson = async (url: string, payload: unknown, signal?: AbortSignal) => 
   if (response.status < 200 || response.status >= 300) {
     throw new WebhookResponseError(response.status)
   }
+
+  return response.status
 }
 
 export const resolveDiscordWebhook = (raw: string): string | null => {
@@ -80,11 +85,11 @@ export const resolveDiscordWebhook = (raw: string): string | null => {
   }
 }
 
-const sendDiscordAlert = async (message: string, signal?: AbortSignal) => {
+const sendDiscordAlert = async (message: string, signal?: AbortSignal, delivery?: DeliveryContext): Promise<DeliveryOutcome> => {
   const webhookUrl = process.env.DISCORD_WEBHOOK_URL
 
   if (!webhookUrl) {
-    return false
+    return NOT_CONFIGURED
   }
 
   const target = resolveDiscordWebhook(webhookUrl)
@@ -94,26 +99,26 @@ const sendDiscordAlert = async (message: string, signal?: AbortSignal) => {
   }
 
   // allowed_mentions vazio: o nome de um monitor (texto do usuário) não pode disparar @everyone/@here nem menções.
-  await postJson(target, { content: sanitizeAlertText(message, 1900), allowed_mentions: { parse: [] } }, signal)
+  const content = delivery ? buildDeliveryContent(message, delivery, 1900) : sanitizeAlertText(message, 1900)
 
-  return true
+  return ACCEPTED(await postJson(target, { content, allowed_mentions: { parse: [] } }, signal))
 }
 
-const sendTelegramAlert = async (message: string, signal?: AbortSignal) => {
+const sendTelegramAlert = async (message: string, signal?: AbortSignal, delivery?: DeliveryContext): Promise<DeliveryOutcome> => {
   const token = process.env.TELEGRAM_BOT_TOKEN
   const chatId = process.env.TELEGRAM_CHAT_ID
 
   if (!token || !chatId) {
-    return false
+    return NOT_CONFIGURED
   }
 
   if (!TELEGRAM_TOKEN.test(token) || !TELEGRAM_CHAT.test(chatId)) {
     throw new WebhookConfigError()
   }
 
-  await postJson(`https://api.telegram.org/bot${token}/sendMessage`, { chat_id: chatId, text: sanitizeAlertText(message, 4000) }, signal)
+  const text = delivery ? buildDeliveryContent(message, delivery, 4000) : sanitizeAlertText(message, 4000)
 
-  return true
+  return ACCEPTED(await postJson(`https://api.telegram.org/bot${token}/sendMessage`, { chat_id: chatId, text }, signal))
 }
 
 /** Falha de entrega por prazo (sem host, usuário nem texto do servidor). */
@@ -145,7 +150,7 @@ export const withDeadline = <T>(work: Promise<T>, ms: number, signal?: AbortSign
     work.then((value) => finish(() => resolve(value)), (error) => finish(() => reject(error)))
   })
 
-const sendEmailAlert = async (message: string, signal?: AbortSignal) => {
+const sendEmailAlert = async (message: string, signal?: AbortSignal, delivery?: DeliveryContext): Promise<DeliveryOutcome> => {
   const host = process.env.SMTP_HOST
   const port = Number(process.env.SMTP_PORT || 587)
   const user = process.env.SMTP_USER
@@ -154,9 +159,10 @@ const sendEmailAlert = async (message: string, signal?: AbortSignal) => {
   const to = process.env.ALERT_EMAIL_TO
 
   if (!host || !user || !pass || !from || !to) {
-    return false
+    return NOT_CONFIGURED
   }
 
+  const phase = { dataStarted: false }
   const transporter = nodemailer.createTransport({
     host,
     port,
@@ -170,51 +176,92 @@ const sendEmailAlert = async (message: string, signal?: AbortSignal) => {
     greetingTimeout: LIMITS.smtpGreetingTimeoutMs,
     socketTimeout: LIMITS.smtpSocketTimeoutMs,
     dnsTimeout: LIMITS.smtpConnectionTimeoutMs,
+    // Só observa em que fase a conexão estava (o conteúdo dos eventos é ignorado e nada é registrado): é a evidência de que
+    // um erro ocorreu antes de qualquer dado da mensagem ser transmitido.
+    debug: true,
+    logger: {
+      level: () => undefined,
+      trace: () => undefined,
+      info: () => undefined,
+      warn: () => undefined,
+      error: () => undefined,
+      fatal: () => undefined,
+      debug: (entry: unknown, message: unknown) => {
+        const tnx = (entry as { tnx?: unknown } | null)?.tnx
+
+        if (tnx === 'message' || (tnx === 'client' && message === 'DATA')) phase.dataStarted = true
+      },
+    },
   })
 
   try {
-    await withDeadline(
+    const info: unknown = await withDeadline(
       transporter.sendMail({
         from,
         to,
         subject: 'Monitorae alert',
-        text: sanitizeAlertText(message),
+        text: delivery ? buildDeliveryContent(message, delivery, MAX_ALERT_LENGTH) : sanitizeAlertText(message),
+        // Message-ID determinístico por entrega (o mesmo em toda tentativa). Ajuda a reconhecer repetição; NÃO garante exactly-once.
+        ...(delivery ? { messageId: smtpMessageId(delivery.deliveryId, from) } : {}),
       }),
       LIMITS.smtpDeliveryDeadlineMs,
       signal,
     )
+    const accepted = (info as { accepted?: unknown } | undefined)?.accepted
+
+    // O nodemailer só resolve com resposta SMTP 2xx; se (raro) devolver a lista e nenhum destinatário foi aceito, é recusa.
+    if (Array.isArray(accepted) && accepted.length === 0) return { kind: 'PERMANENT', code: 'SMTP_REJECTED' }
+
+    return ACCEPTED()
+  } catch (error) {
+    // O prazo geral (withDeadline) NÃO vira evidência de "nada entregue": o nodemailer segue em segundo plano e pode concluir o envio.
+    if (error && typeof error === 'object' && !(error instanceof EmailDeliveryTimeoutError)) (error as Record<symbol, unknown>)[SMTP_DATA_STARTED] = phase.dataStarted
+
+    throw error
   } finally {
     transporter.close()
   }
-
-  return true
 }
 
-const sendAlert = async (channel: AlertChannel, message: string, signal?: AbortSignal) => {
+const sendAlert = async (channel: AlertChannel, message: string, signal?: AbortSignal, delivery?: DeliveryContext): Promise<DeliveryOutcome> => {
   if (channel === 'DISCORD') {
-    return sendDiscordAlert(message, signal)
+    return sendDiscordAlert(message, signal, delivery)
   }
 
   if (channel === 'TELEGRAM') {
-    return sendTelegramAlert(message, signal)
+    return sendTelegramAlert(message, signal, delivery)
   }
 
-  return sendEmailAlert(message, signal)
+  return sendEmailAlert(message, signal, delivery)
 }
+
+const webhookErrors = {
+  isResponseError: (error: unknown) => (error instanceof WebhookResponseError ? error.httpStatus : null),
+  isConfigError: (error: unknown) => error instanceof WebhookConfigError,
+}
+
+export type AttemptOptions = { signal?: AbortSignal; delivery?: DeliveryContext }
 
 /**
- * Envia o alerta por um canal. Falhas são registradas apenas com dados seguros
- * (canal, categoria, código e status HTTP): o erro do axios carrega a URL do
- * webhook/bot (com token) e os headers, e nunca deve ir para o log.
+ * Uma tentativa de entrega com resultado ESTRUTURADO (ACCEPTED / TRANSIENT / PERMANENT / NOT_CONFIGURED / UNKNOWN).
+ * Nunca lança. Falhas são registradas apenas com dados seguros (canal, categoria, código e status HTTP): o erro do axios
+ * carrega a URL do webhook/bot (com token) e os headers, e nunca deve ir para o log nem para o resultado.
+ *
+ * Sem `delivery` o conteúdo é exatamente o do envio inline atual. Com `delivery` (uso futuro do dispatcher) o conteúdo ganha
+ * o rodapé (horário UTC, referência curta, marcador de atraso) e o e-mail recebe um Message-ID determinístico.
  */
-export const deliverAlert = async (channel: AlertChannel, message: string, signal?: AbortSignal): Promise<boolean> => {
+export const attemptDelivery = async (channel: AlertChannel, message: string, { signal, delivery }: AttemptOptions = {}): Promise<DeliveryOutcome> => {
   try {
-    return await sendAlert(channel, message, signal)
+    return await sendAlert(channel, message, signal, delivery)
   } catch (error) {
     logSafeError('ALERT', error, { channel })
-    return false
+
+    return classifyError(error, webhookErrors)
   }
 }
+
+/** Adaptador do contrato antigo (booleano): `true` somente quando o provedor aceitou. Mesmo comportamento de antes. */
+export const deliverAlert = async (channel: AlertChannel, message: string, signal?: AbortSignal): Promise<boolean> => isAccepted(await attemptDelivery(channel, message, { signal }))
 
 type AlertWriter = Pick<Prisma.TransactionClient, 'alert'>
 export type AlertIntent = { id: string; channel: AlertChannel; message: string }
